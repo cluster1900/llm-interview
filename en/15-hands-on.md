@@ -1136,3 +1136,43 @@ Integration: the classifier returns 0.9 for the first 64 tokens and 0.1 afterwar
 - How do you prove the first-token path has no `await classify`: a fake classifier `sleep(50ms)` must still yield TTFT below that sleep?
 
 **Reasoning:** The goal is to watch off-topic while generating, without letting the classifier own the first byte. Incomplete-hypothesis scores flip. So run classify in parallel with decode, treat flips with hysteresis, accept a high-then-low trace as no-stop, and accept TTFT by never awaiting classify on the first packet.
+
+## CODE-033. Hand-write LoRA’s forward and merge: y = xW + s·(xA)B, and W′ = W + s·AB. Given In=8, Out=6, r=2, α=16, how do you write the functions and, with the same random draw, assert that the two paths match? Why must you not rewrite W in place while training dropout is still on, or while W is stored in 4-bit?
+
+**Answer:** Adopt shapes x as (B, In), W as (In, Out), A as (In, r), B as (r, Out), and scale s=α/r. The forward path is one multiply by the base, plus the low-rank side path s·(xA)B. Merge writes s·AB into W, after which inference is only xW′ and no longer walks A and B separately. The two identities are the same in linear algebra, `(xA)B = x(AB)`, so on the same inputs they should agree to numerical error. Here s=16/2=8, not 16 and not 1; dropping s and then comparing with an already merged W′ is off by an order of magnitude. Merge is legal only at inference, and only when the side path is purely linear. If the LoRA path still applies dropout in training, AB cannot be folded into W, or you would bake a random mask into the weights. If W is stored in 4-bit, you also cannot add once on the quantized bins; dequantize then add. Re-quantizing introduces error, or you leave float A and B beside the quantized base and keep the side path at inference.
+
+**Deep dive:** Write both paths with a fixed seed and assert. The snippet below should run as-is: the max absolute gap between an unscaled side path and the merged result is about 31.6, so s cannot be dropped; the merged path and the forward path should agree to about 1e-14.
+
+```python
+import numpy as np
+
+def lora_forward(x, W, A, B, scale):
+    return x @ W + scale * ((x @ A) @ B)
+
+def merge_lora(W, A, B, scale):
+    return W + scale * (A @ B)
+
+rng = np.random.default_rng(33)
+x = rng.normal(size=(4, 8))
+W = rng.normal(size=(8, 6))
+A = rng.normal(size=(8, 2))
+B = rng.normal(size=(2, 6))
+scale = 16 / 2
+y = lora_forward(x, W, A, B, scale)
+y_m = x @ merge_lora(W, A, B, scale)
+y_bad = lora_forward(x, W, A, B, 1.0)
+assert np.allclose(y, y_m, atol=1e-12)
+assert abs(y[0, 0] - 10.539376) < 1e-6
+assert np.max(np.abs(y_bad - y_m)) > 10
+```
+
+Tests should also lock shapes: A’s first dimension must equal In, B’s second must equal Out, and the ranks must match, so no one multiplies B@A backwards. The batch rank may be more than one, but the last axis must be In. Do not switch to an (Out, In) Linear layout in the same problem and forget to transpose; that silently adds into the wrong place at merge time. A training check: apply a fixed dropout mask on the side path, then assert that the merged result does not equal the masked forward. For the 4-bit path, a fixture that fake-quantizes then adds should assert that the gap to a pure-float W′ is larger than machine epsilon, as evidence that you must not rewrite 4-bit W in place.
+
+**Follow-ups:** When several LoRAs hang on the same base, when you may fold one of them into W as a dedicated replica, and when you must keep the side path and select A, B per request; if α is written 16 but an implementation uses some rule other than 16/r (some code uses s=α), how a unit test catches that convention gap; whether a bias, if present, is touched at merge time.
+
+**Extended questions:**
+- If someone stores A and B as (r, In) and (Out, r), which transposes belong in forward versus merge, and how do tests stop the two conventions from being mixed?
+- If the inference graph has already compiled W into a fixed-shape kernel, must W′ be recompiled, or do you have to keep the side path?
+- How would you accept a dedicated replica with “the same x, only one extra copy of W in memory, A and B no longer resident,” and still show this does not contradict “do not merge during training”?
+
+**Reasoning:** The goal is a LoRA forward you can assert, and a merge of the side path into W when that is legal. The constraints are that dropout and quantization break the equivalence of “add then multiply” and “multiply then add,” and that the scale must be α/r. So align the two float paths on the same random draw, lock the scale with the dropped-s counterexample, and use a mask plus a fake-quant fixture to mark when rewriting W is forbidden. Accept that y matches y_m, that y[0,0] is 10.539376, and that dropping s makes the max absolute gap larger than 10.
