@@ -32,13 +32,13 @@ Each question is organized in five layers:
 | 06 | `EMB` | [Embedding 与向量检索](zh/06-embeddings-vector-search.md) | [Embeddings and Vector Search](en/06-embeddings-vector-search.md) | 28 |
 | 07 | `RAG` | [检索增强生成](zh/07-rag.md) | [Retrieval-Augmented Generation](en/07-rag.md) | 43 |
 | 08 | `AGENT` | [Agent、工具调用与 MCP](zh/08-agents-tools-mcp.md) | [Agents, Tool Use and MCP](en/08-agents-tools-mcp.md) | 57 |
-| 09 | `MM` | [多模态与语音](zh/09-multimodal-voice.md) | [Multimodal AI and Voice](en/09-multimodal-voice.md) | 35 |
+| 09 | `MM` | [多模态与语音](zh/09-multimodal-voice.md) | [Multimodal AI and Voice](en/09-multimodal-voice.md) | 36 |
 | 10 | `SERVE` | [推理优化与模型服务](zh/10-inference-serving.md) | [Inference Optimization and Serving](en/10-inference-serving.md) | 61 |
-| 11 | `OPS` | [LLMOps 与生产可靠性](zh/11-llmops-reliability.md) | [LLMOps and Production Reliability](en/11-llmops-reliability.md) | 40 |
+| 11 | `OPS` | [LLMOps 与生产可靠性](zh/11-llmops-reliability.md) | [LLMOps and Production Reliability](en/11-llmops-reliability.md) | 41 |
 | 12 | `EVAL` | [评估与测试](zh/12-evaluation.md) | [Evaluation and Testing](en/12-evaluation.md) | 42 |
-| 13 | `SAFE` | [安全、隐私与治理](zh/13-safety-privacy-governance.md) | [Safety, Privacy and Governance](en/13-safety-privacy-governance.md) | 53 |
-| 14 | `DESIGN` | [系统设计案例](zh/14-system-design-cases.md) | [System Design Cases](en/14-system-design-cases.md) | 43 |
-| 15 | `CODE` | [手写实现](zh/15-hands-on.md) | [Hands-on Implementation](en/15-hands-on.md) | 32 |
+| 13 | `SAFE` | [安全、隐私与治理](zh/13-safety-privacy-governance.md) | [Safety, Privacy and Governance](en/13-safety-privacy-governance.md) | 54 |
+| 14 | `DESIGN` | [系统设计案例](zh/14-system-design-cases.md) | [System Design Cases](en/14-system-design-cases.md) | 44 |
+| 15 | `CODE` | [手写实现](zh/15-hands-on.md) | [Hands-on Implementation](en/15-hands-on.md) | 33 |
 | 16 | `CAREER` | [工程判断与沟通](zh/16-judgment-communication.md) | [Engineering Judgment and Communication](en/16-judgment-communication.md) | 22 |
 
 ## 许可证 / License
