@@ -403,3 +403,41 @@ Keep the sequence level separate too: the KL of a whole response is the sum of p
 - Under the same GRPO config, if you move the KL term from the loss into the reward, how do you expect training dynamics to change, and which curves do you monitor?
 
 **Reasoning:** Separate two questions first: estimating the value of KL, and taking the gradient of KL. For the value, look at bias and variance: k3 is both unbiased and non-negative, k2 is biased but the most stable, k1 is unbiased but noisy. For the gradient, check what autograd actually differentiates: once the sampling distribution is a constant, k2 maps to reverse KL, k3 to forward KL, and k1 does nothing in expectation. So decide the direction of the constraint before choosing an estimator, then decide whether KL lives in the reward or the loss, and confirm with a small numerical check that the gradient is the one you meant.
+
+## ALIGN-027. An online assistant receives many user thumbs-up and thumbs-down every day, but there are almost never two paired answers for the same prompt, so the chosen/rejected pairs that DPO needs cannot be built. KTO (Ethayarajh et al., 2024) uses only a binary signal of whether an answer is desirable or undesirable. How does its loss treat desirable and undesirable examples? What is the reference point z0, and how is it estimated in practice? If the ratio of desirable to undesirable examples is 1:10, how should λ_D and λ_U be set? Let β = 0.5 and z0 = 0.5, with sequence log-probabilities as follows: desirable example A, policy −20.0 and reference −21.0; undesirable example B, policy −30.0 and reference −27.0; desirable example C, policy −22.5 and reference −21.0. What are the implicit reward and the loss of each example (all λ = 1)?
+
+**Answer:** KTO treats each example on its own as "desirable" or "undesirable" and does not need paired answers for the same prompt. The implicit reward is the same as in DPO, r_θ(x, y) = log π_θ(y|x) − log π_ref(y|x). The reference point z0 is the KL between the policy and the reference model, KL(π_θ(y′|x) ‖ π_ref(y′|x)), which says how far the current model has moved from the reference on average. The value of a desirable example is λ_D·σ(β(r_θ − z0)), the value of an undesirable example is λ_U·σ(β(z0 − r_θ)), and the loss is λ_y − v(x, y). So desirable examples are pushed to have r_θ above the reference point, and undesirable ones to have r_θ below it; the sigmoid makes gains diminish once the reward is far from the reference point, matching the diminishing sensitivity in prospect theory. Estimating z0 as defined would require sampling from π_θ to estimate the KL, which is slow. In practice, outputs within the same micro-batch are shifted to form mismatched pairs such as (x1, y2), (x2, y3), and max(0, average of log(π_θ(y_j|x_i)/π_ref(y_j|x_i))) is used as a z0 shared by the whole micro-batch; this is a biased but convenient estimate and costs one extra forward pass. The paper recommends that λ_D·n_D/(λ_U·n_U) lie in [1, 3/2], where n_D and n_U are the numbers of desirable and undesirable examples; at 1:10, with λ_U = 1, λ_D is in [10, 15]. Numbers: for A, r = −20.0 − (−21.0) = 1.0, and the loss is 1 − σ(0.5×(1.0 − 0.5)) = 1 − σ(0.25) ≈ 0.4378; for B, r = −30.0 − (−27.0) = −3.0, and the loss is 1 − σ(0.5×(0.5 − (−3.0))) = 1 − σ(1.75) ≈ 0.1480; for C, r = −22.5 − (−21.0) = −1.5, and although it is desirable, its implicit reward is below the reference point, so the loss is 1 − σ(0.5×(−1.5 − 0.5)) = 1 − σ(−1.0) ≈ 0.7311.
+
+**Deep dive:** The three examples can be computed directly:
+
+```python
+import math
+def sigmoid(z): return 1 / (1 + math.exp(-z))
+def kto_loss(lp_policy, lp_ref, desirable, beta=0.5, z0=0.5, lam=1.0):
+    r = lp_policy - lp_ref
+    v = sigmoid(beta * (r - z0)) if desirable else sigmoid(beta * (z0 - r))
+    return r, lam - lam * v
+for name, lp, lr, des in (("A", -20.0, -21.0, True), ("B", -30.0, -27.0, False), ("C", -22.5, -21.0, True)):
+    r, loss = kto_loss(lp, lr, des)
+    print(name, "r =", r, "loss =", round(loss, 4))
+assert kto_loss(-20.0, -21.0, True)[1] < kto_loss(-22.5, -21.0, True)[1]
+```
+
+Output: A has r = 1.0 and loss about 0.4378; B has r = −3.0 and loss about 0.1480; C has r = −1.5 and loss about 0.7311. C shows that "labeled desirable" does not mean "small loss": its policy probability is lower than the reference, and its loss is even larger than that of the undesirable example B.
+
+The difference from DPO is in the form of the data, not only the formula. Each DPO term is the difference between chosen and rejected answers to the same prompt and optimizes their relative margin; each KTO term has only one answer and uses the reference point to judge whether it is good or bad relative to the "average drift." So online logs such as thumbs-up, thumbs-down, or human review pass/fail can be used directly, without generating and labeling another answer for each prompt. The paper splits n preference pairs into 2n binary examples for KTO and reports matching or exceeding DPO at scales from 1B to 30B; it also reports that KTO still works on imbalanced data with very few desirable examples. These are the paper's results under its own experimental setup, and they should be compared again on new data.
+
+Role of the reference point: z0 is a baseline shared by the batch. If the model as a whole has drifted far from the reference, z0 grows too, and a desirable example must beat this baseline to count as "good," which limits lowering the loss by raising probabilities overall. The paper notes that if KTO is preceded by SFT and the SFT data is a subset of the KTO data, z0 can be set to 0; otherwise z0 needs to be estimated.
+
+λ_D and λ_U control the weight of the two classes. Both are 1 by default; with imbalanced data they are adjusted by the ratio above so that the two classes' contributions to the total loss are not too far apart. When the learning rate is too aggressive, the paper observes that the implicit rewards of both desirable and undesirable examples decline; ideally only the undesirable ones should decline.
+
+Limits: binary signals are cheap, but a thumbs-up may come from a polite tone rather than correctness, and that noise goes straight into the loss; if high-quality paired preferences already exist, DPO remains the direct choice. For evaluation, track the mean implicit reward of desirable and undesirable examples separately, the KL to the reference model, output length, and task accuracy.
+
+**Follow-ups:** If many thumbs-up examples are "good tone but wrong answer," what will KTO learn, and how would you filter on the data side? Why does the z0 estimate use mismatched pairs rather than the original pairs? If the same prompt has both up and down votes, how do KTO and DPO each use that information?
+
+**Extended questions:**
+- Change β from 0.5 to 0.1, recompute the loss of example A, and explain how the sensitivity of the loss to reward changes when β gets smaller.
+- With 2000 desirable and 5000 undesirable examples, what range can λ_D take when λ_U = 1, using the paper's ratio interval?
+- Write the shifted estimate of z0 and explain why it takes max(0, ·).
+
+**Reasoning:** The goal is to align a model using only thumbs-up and thumbs-down data. The constraint is that there are no paired answers for the same prompt, so DPO's difference loss cannot be computed directly. KTO replaces the other answer with the reference point z0: the loss gets smaller when desirable examples have reward above z0 and undesirable ones have reward below z0. First confirm that the data fits binary feedback, then compute each example's implicit reward and loss from the formula, set λ_D and λ_U from the class ratio, and explain how z0 is estimated. Accept the answer if the three examples' numbers are right and it explains why the desirable example C has a larger loss.
