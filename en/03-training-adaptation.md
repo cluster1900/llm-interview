@@ -577,3 +577,51 @@ Gradient clipping happens once, after accumulation and the all-reduce, on the fu
 - With only logs and no code access, how would two short experiments tell you whether a training framework has this bug?
 
 **Reasoning:** The objective comes before the implementation: first write down that you want the average loss over all response tokens in the window, then check the actual weight each code path gives every token. The naive weight varies with the token count inside each micro-batch and matches the objective only when all n_i are equal, so the problem shows up only on variable-length data with ignored labels. The fix replaces the denominator with the token total across the whole window and all GPUs, plus the factor W from DDP averaging. Accept on "one accumulated step equals one non-accumulated step," not on whether the loss curve looks nice.
+
+## TRAIN-035. The same pretraining script runs stably on GPUs that support bf16. Moved to older GPUs suited only to fp16 mixed precision, without loss scaling many gradients become 0 and the loss barely drops. How many bits do fp16 and bf16 use for the exponent and for the mantissa? Why does fp16 training usually need loss scaling while bf16 usually does not? What does a gradient of 1×10⁻⁸ become in fp16? Also, a weight of 1.0 is decreased by 0.001 per step for 1000 steps; what do you get if the updates accumulate directly on the bf16 weight, and why does mixed precision keep an fp32 master copy of the weights?
+
+**Answer:** fp16 has 1 sign bit, 5 exponent bits, and 10 mantissa bits; bf16 has 1 sign bit, 8 exponent bits, and 7 mantissa bits. bf16 has as many exponent bits as fp32, so its range is close to fp32 (smallest normal about 1.18×10⁻³⁸), and the small gradients common in training do not underflow; the cost is a 7-bit mantissa, so the gap between neighboring representable numbers is larger. fp16 has a 10-bit mantissa and higher precision, but only 5 exponent bits: the smallest normal is about 6.10×10⁻⁵ and the smallest subnormal about 5.96×10⁻⁸, so many small gradients become exactly 0. Loss scaling multiplies the loss by a scale factor S before backpropagation, which multiplies all gradients by S and moves them into the range fp16 can represent; the gradients are divided by S again before the optimizer update. A gradient of 1×10⁻⁸ is below the smallest fp16 subnormal and becomes 0 when cast to fp16; bf16 stores it as about 1.001×10⁻⁸. For the second question: in bf16, neighboring numbers near 1.0 are 2⁻⁷ = 0.0078125 apart, and 0.001 is less than half that gap, 0.00390625, so 1.0 − 0.001 rounds back to 1.0. Over 1000 steps every update is rounded away and the result is still 1.0, while the true value should be 0.0. Mixed precision therefore keeps fp32 master weights: small updates accumulate in fp32, and the weights are cast to bf16 or fp16 only for the forward and backward passes.
+
+**Deep dive:** Verify with numpy's fp16 and a small function that rounds fp32 to bf16 precision:
+
+```python
+import numpy as np
+
+def to_bf16(x):
+    """Round float32 to bfloat16 precision, round-to-nearest-even; returns float32."""
+    u = np.asarray(x, dtype=np.float32).view(np.uint32)
+    rounded = u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))
+    return (rounded & np.uint32(0xFFFF0000)).view(np.float32)
+
+for g in (1e-8, 3e-8):
+    print(g, "fp16:", float(np.float16(g)), "bf16:", float(to_bf16(g)))
+with np.errstate(over="ignore"):
+    print("70000 -> fp16:", float(np.float16(70000.0)), "bf16:", float(to_bf16(70000.0)))
+
+w16, w32 = np.float32(1.0), np.float32(1.0)
+for _ in range(1000):
+    w16 = to_bf16(w16 - np.float32(0.001))
+    w32 = np.float32(w32 - np.float32(0.001))
+master = np.float32(1.0)
+for _ in range(1000):
+    master = np.float32(master - np.float32(0.001))
+print("bf16 weight:", float(w16), "fp32:", float(w32), "fp32 master then cast:", float(to_bf16(master)))
+assert float(np.float16(1e-8)) == 0.0 and float(w16) == 1.0
+```
+
+Output: 1e-8 is 0.0 in fp16 and about 1.0012×10⁻⁸ in bf16; 3e-8 is rounded in fp16 to the smallest subnormal, about 5.96×10⁻⁸, so it is no longer the original value, while bf16 keeps about 3.0035×10⁻⁸. 70000 exceeds the fp16 maximum of 65504 and becomes inf, while bf16 gives about 70144. After 1000 steps the bf16 weight is still 1.0, and the fp32 accumulation is about 9.32×10⁻⁶ (0.001 itself is not exactly representable, so it is not exactly 0); accumulating in an fp32 master and then casting to bf16 gives about 9.30×10⁻⁶, so the updates are not lost.
+
+Two ways to do loss scaling. Static scaling picks one S and skips the step if inf or NaN appears. Dynamic scaling doubles S after a number of consecutive steps without overflow, and skips the update and halves S whenever gradients contain inf or NaN. If S is too large, the scaled gradients overflow; if S is too small, small gradients still underflow, which is why it is adjusted dynamically. In either case, gradient clipping and optimizer-state updates happen after dividing by S, in fp32.
+
+Keep range and precision separate. bf16 fixes range: more exponent bits mean less overflow and underflow, so loss scaling is usually unnecessary. bf16 does not fix precision: it has 3 fewer mantissa bits, and near 1 its gap is 8 times that of fp16, one reason fp32 master weights are needed. fp16 has better precision but a narrow range, so the older GPUs above need loss scaling. Both formats take 2 bytes per number, so memory use is the same.
+
+A few easy mix-ups: the optimizer's first and second moments are usually stored in fp32 too, for the same reason of accumulating small quantities; reductions (such as LayerNorm mean and variance, or softmax) are often computed in fp32; TF32 is a compute format for matrix multiplies with a 10-bit mantissa and an 8-bit exponent, not a storage format. To tell whether a run has a precision problem, compare the first few steps of loss and gradient norm on the same batch in fp32, rather than only looking at the final curve.
+
+**Follow-ups:** If dynamic loss scaling keeps halving, what does that say about the gradient distribution, and where would you look first? Is a gradient norm that suddenly becomes inf in bf16 training the same kind of problem as fp16 gradients underflowing to 0? If the fp32 master weights are removed and bf16 weights and bf16 optimizer states are used directly, what usually breaks first?
+
+**Extended questions:**
+- Write the sign, exponent, and mantissa bit counts of fp16 and bf16, and give the order of magnitude of each smallest normal.
+- For a gradient of 3×10⁻⁸, how large must the scale S be at minimum for it to exceed the smallest fp16 normal, 6.10×10⁻⁵?
+- A bf16 weight is 1.0 and is instead increased by 0.001 per step for 1000 steps. What is the result, and why?
+
+**Reasoning:** The goal is to explain why the same script behaves differently in the two 16-bit formats. The constraint is that 16 bits must be split between exponent and mantissa: fp16 favors precision with a narrow range, bf16 favors range with coarse precision. First use the bit widths to decide whether small gradients underflow, which shows fp16 needs loss scaling and bf16 usually does not; then use the gap near 1.0 to show that bf16 swallows small updates, which is why fp32 master weights are kept. Verify with concrete numbers: 1×10⁻⁸ is 0 in fp16, and 1000 bf16 updates of 0.001 leave the weight at 1.0.

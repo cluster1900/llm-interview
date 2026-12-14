@@ -774,3 +774,43 @@ Edge conditions: MLA is a structure fixed at training time. An already trained M
 - To save memory by converting an existing GQA model to MLA, how would you design continued training and acceptance, and which long-context metrics expose problems first?
 
 **Reasoning:** The goal is to minimize the KV bytes read in each decode step without collapsing attention into MQA, where every head shares one K and V. The path is to change what is cached from per-head K and V to one low-rank latent shared by all heads, then use matrix associativity to move the up-projections onto the query and output side, so the cache really holds only 576 numbers. RoPE makes the middle matrix depend on the position offset and breaks associativity, so position must travel on a narrow branch that is not absorbed. For acceptance, look at three things together: cache bytes per token, decode throughput, and long-context quality; do not report the 56.9× compression ratio alone.
+
+## ARCH-048. Differential Transformer (Microsoft, 2024) does not use a single softmax attention map. It splits each head into two sets of queries and keys, computes two maps, and subtracts them: DiffAttn = (softmax(Q1·K1ᵀ/√d) − λ·softmax(Q2·K2ᵀ/√d))·V. For one query over 4 keys, the two score rows (already divided by √d) are [3, 2, 1, 0] and [1, 2, 2, 1], λ = 0.8, and the four rows of V are (1, 0), (0, 1), (1, 1), (2, 1). What are the four weights after subtraction, and what do they sum to? How does the output differ from ordinary attention? To keep parameter count and compute aligned with an ordinary Transformer, how must the number of heads and the V width per head change? Can this design directly replace an already trained model?
+
+**Answer:** Take the softmax of each row first. The softmax of [3, 2, 1, 0] is about [0.6439, 0.2369, 0.0871, 0.0321], and the softmax of [1, 2, 2, 1] is about [0.1345, 0.3655, 0.3655, 0.1345]. With λ = 0.8, λ times the second map is about [0.1076, 0.2924, 0.2924, 0.1076], and the subtraction gives differential weights [0.5363, −0.0555, −0.2053, −0.0755]. The four weights sum to 1 − λ = 0.2, not 1, and three of them are negative. Ordinary attention weights are non-negative and sum to 1, so the output always lies in the convex hull of the rows of V; differential weights can be negative, which subtracts part of V from the output and can cancel the "attention noise" shared by the two maps, the motivation given in the paper. Multiplying by V, the differential output is about (0.1800, −0.3363), while ordinary attention using only the first map gives about (0.7952, 0.3561); the two differ a lot, and a per-head normalization afterwards brings the scale back. To align parameter counts: an ordinary head projects Q, K, and V with width d each; a differential head has two sets of Q and two sets of K, and its V has width 2d, so the number of heads is h = d_model/(2d), half the ordinary d_model/d. With d_model = 4096 and d = 128, that is 32 ordinary heads versus 16 differential heads, and the Q, K, V, and O projections each stay on the order of 4096×4096. Because the attention computation itself changes, a trained ordinary model cannot simply switch to this structure; it needs pretraining from scratch or continued training after the structural change.
+
+**Deep dive:** The code makes this row explicit:
+
+```python
+import numpy as np
+def softmax(z):
+    z = np.asarray(z, float); e = np.exp(z - z.max()); return e / e.sum()
+l1 = np.array([3., 2., 1., 0.])     # first score row, already divided by sqrt(d)
+l2 = np.array([1., 2., 2., 1.])     # second score row
+V = np.array([[1., 0.], [0., 1.], [1., 1.], [2., 1.]])
+lam = 0.8
+a1, a2 = softmax(l1), softmax(l2)
+w = a1 - lam * a2
+print(np.round(a1, 4), np.round(a2, 4))
+print(np.round(w, 4), round(w.sum(), 4), np.round(w @ V, 4), np.round(a1 @ V, 4))
+assert np.isclose(w.sum(), 1 - lam) and (w < 0).any()
+```
+
+The first output line holds the two softmax maps; the second holds the differential weights, their sum 0.2, the differential output (0.1800, −0.3363), and the ordinary attention output (0.7952, 0.3561).
+
+λ is not a fixed constant. The paper parameterizes it as λ = exp(λ_q1·λ_k1) − exp(λ_q2·λ_k2) + λ_init, where λ_q1, λ_k1, λ_q2, λ_k2 are learnable vectors and λ_init is an initialization constant; heads within the same layer share λ. λ_init depends on the layer index l (starting at 1): λ_init = 0.8 − 0.6·exp(−0.3·(l − 1)). Layer 1 gets 0.8 − 0.6 = 0.2, layer 2 about 0.3555, layer 8 about 0.7265, approaching 0.8 in deeper layers. The paper also tried one λ_init (for example 0.8) for all layers.
+
+Normalization is what makes the design train stably. Differential weights are positive and negative and do not sum to 1, and the statistics of head outputs vary more across heads than in ordinary attention, so the paper applies RMSNorm inside each head separately (written as GroupNorm in the figure) and then multiplies by a fixed factor (1 − λ_init), which keeps gradient scales close to an ordinary Transformer and lets the original hyperparameters be reused. In the ablation, removing this step made validation loss worse than the ordinary Transformer.
+
+KV cache: each differential head stores two sets of keys (d each) and one 2d-wide V, that is 4d elements per token per head; with half as many heads, the cached elements per token per layer are the same as ordinary multi-head attention, 2·d_model. Compute-wise two attention maps are formed, but heads are halved and V is doubled; the paper notes that FlashAttention-style kernels can be reused directly (ones that support V with a different dimension from Q and K, or by splitting V in half and computing each part separately).
+
+Limits: it targets attention that spreads weight onto irrelevant tokens, and the paper reports gains on long-context retrieval and reduced in-context hallucination; the cost is a structural change plus retraining, and mainstream open models had not broadly adopted it at the time. In an interview, present it as an example of "attention maps can carry negative weights," and do not promise a fixed improvement.
+
+**Follow-ups:** If λ is learned close to 0 or close to 1, what does differential attention reduce to in each case? If the two maps are almost identical, what happens to the output, and what role does per-head normalization play there? If it is added to an existing RoPE model, do both sets of Q and K get rotary position encodings?
+
+**Extended questions:**
+- Change λ from 0.8 to 0.5, recompute the four differential weights and their sum, and say whether the number of negative weights changes.
+- Write the ordinary and differential head counts for d_model = 2048, d = 64, and check the KV cache elements per token per layer.
+- Why is the differential output scaled by (1 − λ_init) afterwards rather than by (1 − λ)?
+
+**Reasoning:** The goal is to understand what "subtracting two attention maps" actually changes. The constraint is that softmax outputs are non-negative and sum to 1, so a single map can only compute a weighted average; after subtraction, weights can be negative and the sum becomes 1 − λ, so the output is no longer a convex combination and a per-head normalization must follow. First compute both maps and the differential weights from the given scores, and check that the sum equals 1 − λ and that negative values appear; then use "two sets of Q, two sets of K, V width 2d, half as many heads" to verify parameter count and KV cache; finally note that this is a structural change that cannot directly replace a trained model. Accept the answer if the weight sum, the negative weights, and the parameter alignment are all computed correctly.

@@ -651,3 +651,56 @@ When not to cluster: questions that come from independent sources to begin with 
 - Raising samples per question from 1 to 5 leaves the clustered standard error almost unchanged. What does that tell you?
 
 **Reasoning:** An error bar measures "how much would the score move on another batch of similar questions," so first ask what the sampling unit is. Here what was sampled is passages, and questions come along with them, so there are 150 independent units, not 1200. The naive formula treats correlated questions as independent and makes the interval about √3.1 times too narrow. Compute passage-clustered standard errors, pair before clustering when comparing models, and average repeated samples within each question first. Draw a conclusion only when the clustered interval supports it.
+
+## EVAL-044. In a code evaluation, the model samples n = 20 answers per problem, c of which pass the unit tests, and you need to report pass@5: the probability that at least one of 5 independent samples for the same problem passes. One person uses 1 − (1 − c/n)⁵ directly, another uses 1 − C(n−c, 5)/C(n, 5). For a problem with 3 passes among 20 samples, what does each estimator give? Which one is unbiased? When the single-sample pass rate is p = 0.2, how large is the bias of the plug-in estimator? Why can't you pool the samples of all problems into one total c and n?
+
+**Answer:** c/n = 3/20 = 0.15. The plug-in estimator is 1 − (1 − 0.15)⁵ = 1 − 0.85⁵ ≈ 1 − 0.4437 = 0.5563. The combinatorial estimator is 1 − C(17, 5)/C(20, 5) = 1 − 6188/15504 ≈ 1 − 0.3991 = 0.6009. The combinatorial estimator is unbiased: it equals the fraction of 5-sample subsets of the 20 samples that contain at least one pass, and for any group of 5 samples the probability of "at least one pass" is the true pass@5, so the average is still unbiased. The plug-in estimator treats the sample pass rate c/n as the true p and plugs it into 1 − (1 − p)^k; for k ≥ 2, 1 − (1 − p)^k is concave in p, so by Jensen's inequality E[1 − (1 − c/n)^k] ≤ 1 − (1 − E[c/n])^k, and it is usually biased downward. With p = 0.2, n = 20, k = 5, the true pass@5 = 1 − 0.8⁵ = 0.6723; the combinatorial estimator also has expectation 0.6723, while the plug-in estimator has expectation about 0.6321, a bias of about −0.0402. You cannot pool samples across problems: pass@k must be computed per problem and then averaged over problems. Problems differ widely in pass rate, and for a nonlinear function "average first, then plug in" differs from "plug in first, then average"; pooling also mixes repeated samples from different problems into one number.
+
+**Deep dive:** The two estimators and their expectations can be checked with this code:
+
+```python
+from math import comb
+from itertools import combinations
+
+def pass_at_k_unbiased(n, c, k):
+    if n - c < k:          # fewer than k failures: every k-subset contains a pass
+        return 1.0
+    return 1.0 - comb(n - c, k) / comb(n, k)
+
+def pass_at_k_plugin(n, c, k):
+    return 1.0 - (1.0 - c / n) ** k
+
+n, c, k = 20, 3, 5
+print(round(pass_at_k_unbiased(n, c, k), 4), round(pass_at_k_plugin(n, c, k), 4))
+
+# enumerate subsets to show the estimator is the fraction of successful k-subsets
+samples = [1, 1, 1] + [0] * 17
+frac = sum(any(s) for s in combinations(samples, k)) / comb(n, k)
+assert abs(frac - pass_at_k_unbiased(n, c, k)) < 1e-12
+
+# expected values under p = 0.2, by summing over the binomial distribution of c
+p = 0.2
+binom = lambda c: comb(n, c) * p ** c * (1 - p) ** (n - c)
+e_unb = sum(binom(c) * pass_at_k_unbiased(n, c, k) for c in range(n + 1))
+e_plug = sum(binom(c) * pass_at_k_plugin(n, c, k) for c in range(n + 1))
+print(round(1 - (1 - p) ** k, 4), round(e_unb, 4), round(e_plug, 4), round(e_plug - (1 - (1 - p) ** k), 4))
+```
+
+The first output line is about 0.6009 and 0.5563; the second holds the true value 0.6723, the combinatorial estimator's expectation 0.6723, the plug-in expectation 0.6321, and the plug-in bias −0.0402. The subset-enumeration assertion passes, showing that the combinatorial formula is the fraction of successful subsets.
+
+Implementations often use a numerically stable form: return 1 directly when n − c < k; otherwise compute 1 − ∏_{i=n−c+1}^{n} (1 − k/i), which avoids overflow of large binomial coefficients.
+
+"Run exactly k times and see whether at least one passes" is itself unbiased; it is a single Bernoulli observation, but each problem gives only one 0/1 result, so the variance is large. The combinatorial estimator averages over all size-k subsets of the n samples, uses more samples, and has lower variance; when n = k the two coincide. The cost is generating n ≥ k samples per problem. In the setting above, the variance of a single "run 5 times" is 0.6723×(1 − 0.6723) ≈ 0.2203, while the combinatorial estimator with n = 20 has variance about 0.0372.
+
+k and n mean different things. k is the number of attempts allowed in the definition of the metric and must match when comparing models; n is the number of samples drawn for estimation, and a larger n only makes the estimate more precise without changing the true pass@k. When reporting, state k, n, the sampling temperature, and whether the combinatorial estimator was used.
+
+Limits: the formula assumes the n samples of a problem are independent and identically distributed. If samples share a cache, use a repair loop, or use different temperatures, independence fails. Problems differ in difficulty, so estimate per problem and then average.
+
+**Follow-ups:** When n = 5 and k = 5, what are the two estimates, and can they still differ? When c = 0, what is each estimate? If the budget allows only 5 samples per problem, which estimate would you report, and how would you give a confidence interval?
+
+**Extended questions:**
+- With n = 20, c = 3, k = 1, what is each estimate? Why is the plug-in estimator no longer biased when k = 1?
+- A problem has all 20 samples passing. What is the combinatorial estimate?
+- Two problems have n = 20, c = 0 and n = 20, c = 10. Compute pass@5 per problem and average, then pool into n = 40, c = 10 and compute; how far apart are the results?
+
+**Reasoning:** The goal is to report a trustworthy pass@k. The constraints are that each problem can be sampled only finitely many times and that pass@k is a nonlinear function of the single-sample pass rate. First write the true pass@k = 1 − (1 − p)^k, then separate the two estimators: the combinatorial estimator is the fraction of successful k-subsets and is unbiased; the plug-in estimator inserts c/n into a concave function and is usually biased downward. Compute per problem, then average over problems, and state k, n, and the estimation method in the report. Verify with the two values 0.6009 and 0.5563 for n = 20, c = 3, k = 5, and with the expectations under p = 0.2.
