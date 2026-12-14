@@ -345,3 +345,99 @@ Accept on two places at once: reward or pass rate on the selected set beats a si
 - Write three discard rules: length residual, log probability under the reference policy, and a hidden test. Which one specifically blocks long flattery?
 
 **Reasoning:** The goal is one offline filter that moves SFT data into the high-score region of the current policy. The constraints are a biased reward, a limited sampling support, and an update graph with no trust region. Keep the graph as sample, score, likelihood on the winner. Use a normal order statistic for the marginal value of N, use temperature so the samples are not copies, and use a length baseline plus a hidden check to cut exploits at the maximum. N saturates first. After that, switch to an online method with a KL instead of stacking more samples.
+
+## ALIGN-026. In RLHF or GRPO you want to keep the policy π_θ close to a reference model π_ref, but you only have tokens sampled from π_θ itself. With r = π_ref/π_θ, consider three single-sample KL estimators k1 = −log r, k2 = ½(log r)², and k3 = (r − 1) − log r. Which are unbiased, which can go negative, and which has more variance? Why is the gradient you get when one of them is a penalty inside the reward different from the gradient you get when it is added to the loss and left to autograd?
+
+**Answer:** Let q = π_θ and p = π_ref, with samples x ~ q; the target is the reverse KL(q‖p) = E_q[log(q/p)]. k1 = log(q/p) has expectation exactly KL, so it is unbiased; but a single sample can be negative (whenever π_θ gives a token less probability than the reference), and its variance is large. k2 = ½(log r)² is always non-negative and low-variance, but biased: its expectation matches KL only to second order when q and p are close. For k3 = (r − 1) − log r: since E_q[r] = Σ_x p(x) = 1, E_q[r − 1] = 0, so E[k3] = E[k1] = KL and it is unbiased too; and since x − 1 − log x ≥ 0, every sample is non-negative and its variance is usually lower than k1's. A four-token toy: q = [0.5, 0.3, 0.15, 0.05], p uniform, true KL ≈ 0.2442. k1 has mean 0.2442, std 0.5994, minimum −1.6094; k2 has mean 0.2094 (about 14% low), std 0.2674; k3 has mean 0.2442, std 0.4985, but hits 2.3906 on the token where q is only 0.05. Gradients must be treated separately. As a penalty in the reward optimized by policy gradient, each estimator is estimating the value of KL, and for k1 the expected gradient is exactly the reverse-KL gradient. When k2 or k3 is used as the reward, the expected policy gradient under on-policy samples from π_θ is not the reverse-KL gradient; only k1's is. Put directly into the loss with the samples treated as constants, things change: k1's expected gradient is 0, k2 gives the gradient of the reverse KL(q‖p), and k3 gives the gradient of the forward KL(p‖q). GRPO, introduced with DeepSeekMath (2024), writes exactly the k3 form into the loss.
+
+**Deep dive:** Lay out the estimates first (all values are exact for the q and p above, not sampled):
+
+| Estimator | Value per token | Mean | Std | Unbiased | Can be negative |
+|---|---|---:|---:|---|---|
+| k1 = −log r | 0.6931, 0.1823, −0.5108, −1.6094 | 0.2442 | 0.5994 | yes | yes |
+| k2 = ½(log r)² | 0.2402, 0.0166, 0.1305, 1.2951 | 0.2094 | 0.2674 | no | no |
+| k3 = (r−1) − log r | 0.1931, 0.0157, 0.1558, 2.3906 | 0.2442 | 0.4985 | yes | no |
+
+The forward KL(p‖q) in this example is 0.3112, different from the reverse 0.2442; the gradient results below are about telling these two apart.
+
+The gradients can be derived directly or checked numerically. With the samples treated as constants (stop-gradient on the sampling distribution): ∇k1 = ∇log q and E_q[∇log q] = 0; ∇k2 = log(q/p)·∇log q, whose expectation is exactly ∇KL(q‖p); ∇k3 = (1 − r)·∇log q, whose expectation is E_q[∇log q] − Σ_x p(x)∇log q(x) = ∇[−E_p log q] = ∇KL(p‖q). The code below uses finite differences on softmax logits and asserts all three:
+
+```python
+import numpy as np
+p = np.array([0.25, 0.25, 0.25, 0.25])     # reference policy
+theta = np.log(np.array([0.5, 0.3, 0.15, 0.05]))
+soft = lambda t: np.exp(t - t.max()) / np.exp(t - t.max()).sum()
+def surrogate(t, which, q_sample):
+    q = soft(t); lr = np.log(p / q); r = p / q
+    k = {"k1": -lr, "k2": 0.5 * lr**2, "k3": (r - 1) - lr}[which]
+    return float(q_sample @ k)             # samples drawn from a frozen q
+def num_grad(f, t, eps=1e-6):
+    g = np.zeros_like(t)
+    for i in range(len(t)):
+        e = np.zeros_like(t); e[i] = eps
+        g[i] = (f(t + e) - f(t - e)) / (2 * eps)
+    return g
+q0 = soft(theta)
+rev = num_grad(lambda t: float(soft(t) @ np.log(soft(t) / p)), theta)   # grad KL(q||p)
+fwd = num_grad(lambda t: float(p @ np.log(p / soft(t))), theta)         # grad KL(p||q)
+g2 = num_grad(lambda t: surrogate(t, "k2", q0), theta)
+g3 = num_grad(lambda t: surrogate(t, "k3", q0), theta)
+g1 = num_grad(lambda t: surrogate(t, "k1", q0), theta)
+assert np.allclose(g2, rev, atol=1e-6)     # k2 as a loss -> reverse-KL gradient
+assert np.allclose(g3, fwd, atol=1e-6)     # k3 as a loss -> forward-KL gradient
+assert np.allclose(g1, 0, atol=1e-6)       # k1 as a loss -> zero in expectation
+print("ok")
+```
+
+This has three engineering consequences. First, "k3 is unbiased, non-negative, and low-variance" is about estimating the value of KL; it suits monitoring curves and reward penalties, and it does not by itself guarantee the gradient direction when used as a loss. Second, adding k3 directly to the loss minimizes the forward KL in expectation: forward KL tends to cover the regions where the reference has probability and pulls π_θ back toward tokens the reference keeps; reverse KL tends to say "do not go where the reference disagrees." The two differ little when q≈p and more the further apart they are. Third, k1 used directly as a loss imposes no constraint in expectation, only noise; the InstructGPT (2022) style puts −β·log(π_θ/π_ref) into the per-token reward and then runs policy gradient, and that path is what corresponds to the reverse KL.
+
+Watch k3's tail too: r = π_ref/π_θ grows when π_θ pushes a reference-approved token very low, k3 grows roughly linearly in r, and an occasional large value can dominate that token's loss. Common stabilizers are computing in log space, clipping log r, and logging both the mean and a high quantile of the KL estimate. If training is off-policy (samples from an older policy), you also need importance ratios before the expectation arguments above hold.
+
+Keep the sequence level separate too: the KL of a whole response is the sum of per-token log ratios; computing k3 per token and summing is not the same quantity as k3 on the whole-sequence ratio, although both have the sequence KL as their expectation.
+
+**Follow-ups:** If you want k3's low variance but the reverse-KL gradient, how should the loss be written? After raising β the reward stops improving; how do you tell whether the KL term is too strong or the estimator is too noisy? When old off-policy samples are reused for several epochs, what corrections does the KL term need?
+
+**Extended questions:**
+- Using the four tokens in the table, compute by hand why k3 is 2.3906 on the q = 0.05 token, and explain what such tokens mean during training.
+- Prove x − 1 − log x ≥ 0 and explain what the equality condition means for KL estimation.
+- Under the same GRPO config, if you move the KL term from the loss into the reward, how do you expect training dynamics to change, and which curves do you monitor?
+
+**Reasoning:** Separate two questions first: estimating the value of KL, and taking the gradient of KL. For the value, look at bias and variance: k3 is both unbiased and non-negative, k2 is biased but the most stable, k1 is unbiased but noisy. For the gradient, check what autograd actually differentiates: once the sampling distribution is a constant, k2 maps to reverse KL, k3 to forward KL, and k1 does nothing in expectation. So decide the direction of the constraint before choosing an estimator, then decide whether KL lives in the reward or the loss, and confirm with a small numerical check that the gradient is the one you meant.
+
+## ALIGN-027. An online assistant receives many user thumbs-up and thumbs-down every day, but there are almost never two paired answers for the same prompt, so the chosen/rejected pairs that DPO needs cannot be built. KTO (Ethayarajh et al., 2024) uses only a binary signal of whether an answer is desirable or undesirable. How does its loss treat desirable and undesirable examples? What is the reference point z0, and how is it estimated in practice? If the ratio of desirable to undesirable examples is 1:10, how should λ_D and λ_U be set? Let β = 0.5 and z0 = 0.5, with sequence log-probabilities as follows: desirable example A, policy −20.0 and reference −21.0; undesirable example B, policy −30.0 and reference −27.0; desirable example C, policy −22.5 and reference −21.0. What are the implicit reward and the loss of each example (all λ = 1)?
+
+**Answer:** KTO treats each example on its own as "desirable" or "undesirable" and does not need paired answers for the same prompt. The implicit reward is the same as in DPO, r_θ(x, y) = log π_θ(y|x) − log π_ref(y|x). The reference point z0 is the KL between the policy and the reference model, KL(π_θ(y′|x) ‖ π_ref(y′|x)), which says how far the current model has moved from the reference on average. The value of a desirable example is λ_D·σ(β(r_θ − z0)), the value of an undesirable example is λ_U·σ(β(z0 − r_θ)), and the loss is λ_y − v(x, y). So desirable examples are pushed to have r_θ above the reference point, and undesirable ones to have r_θ below it; the sigmoid makes gains diminish once the reward is far from the reference point, matching the diminishing sensitivity in prospect theory. Estimating z0 as defined would require sampling from π_θ to estimate the KL, which is slow. In practice, outputs within the same micro-batch are shifted to form mismatched pairs such as (x1, y2), (x2, y3), and max(0, average of log(π_θ(y_j|x_i)/π_ref(y_j|x_i))) is used as a z0 shared by the whole micro-batch; this is a biased but convenient estimate and costs one extra forward pass. The paper recommends that λ_D·n_D/(λ_U·n_U) lie in [1, 3/2], where n_D and n_U are the numbers of desirable and undesirable examples; at 1:10, with λ_U = 1, λ_D is in [10, 15]. Numbers: for A, r = −20.0 − (−21.0) = 1.0, and the loss is 1 − σ(0.5×(1.0 − 0.5)) = 1 − σ(0.25) ≈ 0.4378; for B, r = −30.0 − (−27.0) = −3.0, and the loss is 1 − σ(0.5×(0.5 − (−3.0))) = 1 − σ(1.75) ≈ 0.1480; for C, r = −22.5 − (−21.0) = −1.5, and although it is desirable, its implicit reward is below the reference point, so the loss is 1 − σ(0.5×(−1.5 − 0.5)) = 1 − σ(−1.0) ≈ 0.7311.
+
+**Deep dive:** The three examples can be computed directly:
+
+```python
+import math
+def sigmoid(z): return 1 / (1 + math.exp(-z))
+def kto_loss(lp_policy, lp_ref, desirable, beta=0.5, z0=0.5, lam=1.0):
+    r = lp_policy - lp_ref
+    v = sigmoid(beta * (r - z0)) if desirable else sigmoid(beta * (z0 - r))
+    return r, lam - lam * v
+for name, lp, lr, des in (("A", -20.0, -21.0, True), ("B", -30.0, -27.0, False), ("C", -22.5, -21.0, True)):
+    r, loss = kto_loss(lp, lr, des)
+    print(name, "r =", r, "loss =", round(loss, 4))
+assert kto_loss(-20.0, -21.0, True)[1] < kto_loss(-22.5, -21.0, True)[1]
+```
+
+Output: A has r = 1.0 and loss about 0.4378; B has r = −3.0 and loss about 0.1480; C has r = −1.5 and loss about 0.7311. C shows that "labeled desirable" does not mean "small loss": its policy probability is lower than the reference, and its loss is even larger than that of the undesirable example B.
+
+The difference from DPO is in the form of the data, not only the formula. Each DPO term is the difference between chosen and rejected answers to the same prompt and optimizes their relative margin; each KTO term has only one answer and uses the reference point to judge whether it is good or bad relative to the "average drift." So online logs such as thumbs-up, thumbs-down, or human review pass/fail can be used directly, without generating and labeling another answer for each prompt. The paper splits n preference pairs into 2n binary examples for KTO and reports matching or exceeding DPO at scales from 1B to 30B; it also reports that KTO still works on imbalanced data with very few desirable examples. These are the paper's results under its own experimental setup, and they should be compared again on new data.
+
+Role of the reference point: z0 is a baseline shared by the batch. If the model as a whole has drifted far from the reference, z0 grows too, and a desirable example must beat this baseline to count as "good," which limits lowering the loss by raising probabilities overall. The paper notes that if KTO is preceded by SFT and the SFT data is a subset of the KTO data, z0 can be set to 0; otherwise z0 needs to be estimated.
+
+λ_D and λ_U control the weight of the two classes. Both are 1 by default; with imbalanced data they are adjusted by the ratio above so that the two classes' contributions to the total loss are not too far apart. When the learning rate is too aggressive, the paper observes that the implicit rewards of both desirable and undesirable examples decline; ideally only the undesirable ones should decline.
+
+Limits: binary signals are cheap, but a thumbs-up may come from a polite tone rather than correctness, and that noise goes straight into the loss; if high-quality paired preferences already exist, DPO remains the direct choice. For evaluation, track the mean implicit reward of desirable and undesirable examples separately, the KL to the reference model, output length, and task accuracy.
+
+**Follow-ups:** If many thumbs-up examples are "good tone but wrong answer," what will KTO learn, and how would you filter on the data side? Why does the z0 estimate use mismatched pairs rather than the original pairs? If the same prompt has both up and down votes, how do KTO and DPO each use that information?
+
+**Extended questions:**
+- Change β from 0.5 to 0.1, recompute the loss of example A, and explain how the sensitivity of the loss to reward changes when β gets smaller.
+- With 2000 desirable and 5000 undesirable examples, what range can λ_D take when λ_U = 1, using the paper's ratio interval?
+- Write the shifted estimate of z0 and explain why it takes max(0, ·).
+
+**Reasoning:** The goal is to align a model using only thumbs-up and thumbs-down data. The constraint is that there are no paired answers for the same prompt, so DPO's difference loss cannot be computed directly. KTO replaces the other answer with the reference point z0: the loss gets smaller when desirable examples have reward above z0 and undesirable ones have reward below z0. First confirm that the data fits binary feedback, then compute each example's implicit reward and loss from the formula, set λ_D and λ_U from the class ratio, and explain how z0 is estimated. Accept the answer if the three examples' numbers are right and it explains why the desirable example C has a larger loss.

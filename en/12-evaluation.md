@@ -611,3 +611,96 @@ The figures 30, 0.173, 0.543, 520, and 20 are scale and sample-size arithmetic. 
 - Write σ with a position term, a length term, and a judge term. With no side-swapped games and A always on the left, which two terms cannot be identified?
 
 **Reasoning:** The goal is a strength that stays comparable across opponent pools, plus an interval, not a table of win rates. The logistic scale shared by Bradley-Terry and Elo turns 30 Elo points into about 0.173 nats and about 4.3 percentage points of win rate, which shows that about 520 direct battles are where a 95% interval just resolves the gap, and 20 do not. Left/right order, length, and judge identity enter the same σ as controls, or they masquerade as r. Accept when the interval is a resample of battles, the anchor is fixed, and position is randomized — not when the win-rate sort looks tidy.
+
+## EVAL-043. A reading-comprehension eval has 1200 questions drawn from 150 passages, 8 per passage. The new model scores 72%, and the report computes its error bar from 1.96·√(p(1−p)/n) as ±2.5 percentage points. Questions under the same passage share difficulty and tend to be right or wrong together. Why is that error bar too narrow? With an intra-cluster correlation of 0.3, how wide is the real error bar and how many independent questions is the set worth? How should you compute it when comparing two models, or when each question is sampled several times?
+
+**Answer:** The report computes its error bar from 1.96·√(p(1−p)/n) as ±2.5 percentage points. √(p(1−p)/n) assumes the 1200 questions are independent. Questions from the same passage share material and difficulty: if the model reads a passage well, its 8 questions are mostly right together, and if it misreads, they are wrong together, so they carry far less information than 8 independent questions. The naive standard error is √(0.72×0.28/1200) ≈ 1.30 points, and the 95% half-width is 1.96×1.30 ≈ 2.54 points. Using the cluster-sampling design effect 1 + (m − 1)ρ with m = 8 questions per passage and intra-cluster correlation ρ = 0.3, the design effect is 3.1; the standard error is multiplied by √3.1 to about 2.28 points, and the 95% half-width becomes about 4.47 points. The effective sample size is only 1200/3.1 ≈ 387 "independent questions." The right tool is a passage-clustered standard error: sum deviations within each passage first, then take the variance across passages; you do not need to know ρ in advance. To compare two models, take the difference on each question (paired by question) and compute a passage-clustered standard error of those differences; pairing cancels question difficulty and clustering handles within-passage correlation, and you need both. When each question is sampled k times at temperature above 0, average within the question first to get a question-level score, then apply the same method; more samples only reduce the variance from "the same question answered randomly," not the variance from "which questions and passages were drawn."
+
+**Deep dive:** The variance splits into three layers: between passages (some passages are just hard), between questions within a passage, and between repeated samples of the same question. Let σ²_a, σ²_q, and σ²_s be the three layers' variances, with A passages, m questions per passage, and k samples per question; the variance of the mean score is about σ²_a/A + σ²_q/(A·m) + σ²_s/(A·m·k). More questions shrink the last two terms, more passages shrink all three, and more samples shrink only the last one. So when the passage layer dominates, the same labeling budget does much more as "more passages, fewer questions each" than as "more questions per passage."
+
+The clustered standard error itself is a few lines:
+
+```python
+import numpy as np
+def cluster_se(x, cluster):
+    """Standard error of mean(x) when items are grouped by cluster (e.g. passage)."""
+    x = np.asarray(x, float); n = len(x); dev = x - x.mean()
+    sums = np.array([dev[cluster == c].sum() for c in np.unique(cluster)])
+    C = len(sums)
+    return np.sqrt(C / (C - 1) * (sums ** 2).sum()) / n   # with small-sample factor
+rng = np.random.default_rng(3)
+cluster = np.repeat(np.arange(150), 8)                     # 150 passages x 8 questions
+ease = rng.normal(0, 1.2, 150)[cluster]                    # shared passage difficulty
+x = (rng.normal(0, 1, 1200) + ease > -0.75).astype(float)
+naive = x.std(ddof=1) / np.sqrt(len(x))
+print(round(x.mean(), 3), round(naive, 4), round(cluster_se(x, cluster), 4))
+assert cluster_se(x, cluster) > naive
+```
+
+In this fixed-seed simulation, accuracy is 0.704, the naive standard error 0.0132, and the clustered one 0.0257; the squared ratio is about 3.79, a design effect near 4. The passage-difficulty variance in the simulation was picked arbitrarily; compute the real design effect from your own data with the function above, and do not copy 3.1 or 3.79.
+
+How to write the paired comparison: for each question compute d_i = model B's score − model A's score; the mean is the gap, and its standard error is cluster_se(d, cluster). Two models tend to do well or badly on the same passages together, and pairing cancels that shared difficulty, so the standard error of the difference is usually smaller than "the root-sum-square of two independent accuracy standard errors"; within-passage correlation is still there, so you still cluster. Report the gap, the clustered standard error, the 95% interval, and the number of passages and questions.
+
+When not to cluster: questions that come from independent sources to begin with (each from a different document and author), or clusters of size one. Check by computing both the clustered and naive standard errors; if they are close, the intra-cluster correlation is small. Another easily missed cluster is "a set of questions generated from one template with different numbers"; like questions under one passage, they tend to be right or wrong together.
+
+**Follow-ups:** With only 20 passages of 60 questions each, is the clustered standard error itself still reliable? Questions are grouped both by passage and by question type; how do you handle two crossed clusterings? If the new model improves a lot on only a few passages, does that count as "better overall"?
+
+**Extended questions:**
+- The budget covers 400 more labeled questions: do you write 50 passages × 8 or 200 passages × 2? Justify it with the variance decomposition.
+- Two models differ by 3 points; the naive interval excludes 0 and the clustered one includes 0. How do you state the conclusion in the report?
+- Raising samples per question from 1 to 5 leaves the clustered standard error almost unchanged. What does that tell you?
+
+**Reasoning:** An error bar measures "how much would the score move on another batch of similar questions," so first ask what the sampling unit is. Here what was sampled is passages, and questions come along with them, so there are 150 independent units, not 1200. The naive formula treats correlated questions as independent and makes the interval about √3.1 times too narrow. Compute passage-clustered standard errors, pair before clustering when comparing models, and average repeated samples within each question first. Draw a conclusion only when the clustered interval supports it.
+
+## EVAL-044. In a code evaluation, the model samples n = 20 answers per problem, c of which pass the unit tests, and you need to report pass@5: the probability that at least one of 5 independent samples for the same problem passes. One person uses 1 − (1 − c/n)⁵ directly, another uses 1 − C(n−c, 5)/C(n, 5). For a problem with 3 passes among 20 samples, what does each estimator give? Which one is unbiased? When the single-sample pass rate is p = 0.2, how large is the bias of the plug-in estimator? Why can't you pool the samples of all problems into one total c and n?
+
+**Answer:** c/n = 3/20 = 0.15. The plug-in estimator is 1 − (1 − 0.15)⁵ = 1 − 0.85⁵ ≈ 1 − 0.4437 = 0.5563. The combinatorial estimator is 1 − C(17, 5)/C(20, 5) = 1 − 6188/15504 ≈ 1 − 0.3991 = 0.6009. The combinatorial estimator is unbiased: it equals the fraction of 5-sample subsets of the 20 samples that contain at least one pass, and for any group of 5 samples the probability of "at least one pass" is the true pass@5, so the average is still unbiased. The plug-in estimator treats the sample pass rate c/n as the true p and plugs it into 1 − (1 − p)^k; for k ≥ 2, 1 − (1 − p)^k is concave in p, so by Jensen's inequality E[1 − (1 − c/n)^k] ≤ 1 − (1 − E[c/n])^k, and it is usually biased downward. With p = 0.2, n = 20, k = 5, the true pass@5 = 1 − 0.8⁵ = 0.6723; the combinatorial estimator also has expectation 0.6723, while the plug-in estimator has expectation about 0.6321, a bias of about −0.0402. You cannot pool samples across problems: pass@k must be computed per problem and then averaged over problems. Problems differ widely in pass rate, and for a nonlinear function "average first, then plug in" differs from "plug in first, then average"; pooling also mixes repeated samples from different problems into one number.
+
+**Deep dive:** The two estimators and their expectations can be checked with this code:
+
+```python
+from math import comb
+from itertools import combinations
+
+def pass_at_k_unbiased(n, c, k):
+    if n - c < k:          # fewer than k failures: every k-subset contains a pass
+        return 1.0
+    return 1.0 - comb(n - c, k) / comb(n, k)
+
+def pass_at_k_plugin(n, c, k):
+    return 1.0 - (1.0 - c / n) ** k
+
+n, c, k = 20, 3, 5
+print(round(pass_at_k_unbiased(n, c, k), 4), round(pass_at_k_plugin(n, c, k), 4))
+
+# enumerate subsets to show the estimator is the fraction of successful k-subsets
+samples = [1, 1, 1] + [0] * 17
+frac = sum(any(s) for s in combinations(samples, k)) / comb(n, k)
+assert abs(frac - pass_at_k_unbiased(n, c, k)) < 1e-12
+
+# expected values under p = 0.2, by summing over the binomial distribution of c
+p = 0.2
+binom = lambda c: comb(n, c) * p ** c * (1 - p) ** (n - c)
+e_unb = sum(binom(c) * pass_at_k_unbiased(n, c, k) for c in range(n + 1))
+e_plug = sum(binom(c) * pass_at_k_plugin(n, c, k) for c in range(n + 1))
+print(round(1 - (1 - p) ** k, 4), round(e_unb, 4), round(e_plug, 4), round(e_plug - (1 - (1 - p) ** k), 4))
+```
+
+The first output line is about 0.6009 and 0.5563; the second holds the true value 0.6723, the combinatorial estimator's expectation 0.6723, the plug-in expectation 0.6321, and the plug-in bias −0.0402. The subset-enumeration assertion passes, showing that the combinatorial formula is the fraction of successful subsets.
+
+Implementations often use a numerically stable form: return 1 directly when n − c < k; otherwise compute 1 − ∏_{i=n−c+1}^{n} (1 − k/i), which avoids overflow of large binomial coefficients.
+
+"Run exactly k times and see whether at least one passes" is itself unbiased; it is a single Bernoulli observation, but each problem gives only one 0/1 result, so the variance is large. The combinatorial estimator averages over all size-k subsets of the n samples, uses more samples, and has lower variance; when n = k the two coincide. The cost is generating n ≥ k samples per problem. In the setting above, the variance of a single "run 5 times" is 0.6723×(1 − 0.6723) ≈ 0.2203, while the combinatorial estimator with n = 20 has variance about 0.0372.
+
+k and n mean different things. k is the number of attempts allowed in the definition of the metric and must match when comparing models; n is the number of samples drawn for estimation, and a larger n only makes the estimate more precise without changing the true pass@k. When reporting, state k, n, the sampling temperature, and whether the combinatorial estimator was used.
+
+Limits: the formula assumes the n samples of a problem are independent and identically distributed. If samples share a cache, use a repair loop, or use different temperatures, independence fails. Problems differ in difficulty, so estimate per problem and then average.
+
+**Follow-ups:** When n = 5 and k = 5, what are the two estimates, and can they still differ? When c = 0, what is each estimate? If the budget allows only 5 samples per problem, which estimate would you report, and how would you give a confidence interval?
+
+**Extended questions:**
+- With n = 20, c = 3, k = 1, what is each estimate? Why is the plug-in estimator no longer biased when k = 1?
+- A problem has all 20 samples passing. What is the combinatorial estimate?
+- Two problems have n = 20, c = 0 and n = 20, c = 10. Compute pass@5 per problem and average, then pool into n = 40, c = 10 and compute; how far apart are the results?
+
+**Reasoning:** The goal is to report a trustworthy pass@k. The constraints are that each problem can be sampled only finitely many times and that pass@k is a nonlinear function of the single-sample pass rate. First write the true pass@k = 1 − (1 − p)^k, then separate the two estimators: the combinatorial estimator is the fraction of successful k-subsets and is unbiased; the plug-in estimator inserts c/n into a concave function and is usually biased downward. Compute per problem, then average over problems, and state k, n, and the estimation method in the report. Verify with the two values 0.6009 and 0.5563 for n = 20, c = 3, k = 5, and with the expectations under p = 0.2.

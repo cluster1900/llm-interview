@@ -1136,3 +1136,113 @@ Integration: the classifier returns 0.9 for the first 64 tokens and 0.1 afterwar
 - How do you prove the first-token path has no `await classify`: a fake classifier `sleep(50ms)` must still yield TTFT below that sleep?
 
 **Reasoning:** The goal is to watch off-topic while generating, without letting the classifier own the first byte. Incomplete-hypothesis scores flip. So run classify in parallel with decode, treat flips with hysteresis, accept a high-then-low trace as no-stop, and accept TTFT by never awaiting classify on the first packet.
+
+## CODE-033. Hand-write LoRA’s forward and merge: y = xW + s·(xA)B, and W′ = W + s·AB. Given In=8, Out=6, r=2, α=16, how do you write the functions and, with the same random draw, assert that the two paths match? Why must you not rewrite W in place while training dropout is still on, or while W is stored in 4-bit?
+
+**Answer:** Adopt shapes x as (B, In), W as (In, Out), A as (In, r), B as (r, Out), and scale s=α/r. The forward path is one multiply by the base, plus the low-rank side path s·(xA)B. Merge writes s·AB into W, after which inference is only xW′ and no longer walks A and B separately. The two identities are the same in linear algebra, `(xA)B = x(AB)`, so on the same inputs they should agree to numerical error. Here s=16/2=8, not 16 and not 1; dropping s and then comparing with an already merged W′ is off by an order of magnitude. Merge is legal only at inference, and only when the side path is purely linear. If the LoRA path still applies dropout in training, AB cannot be folded into W, or you would bake a random mask into the weights. If W is stored in 4-bit, you also cannot add once on the quantized bins; dequantize then add. Re-quantizing introduces error, or you leave float A and B beside the quantized base and keep the side path at inference.
+
+**Deep dive:** Write both paths with a fixed seed and assert. The snippet below should run as-is: the max absolute gap between an unscaled side path and the merged result is about 31.6, so s cannot be dropped; the merged path and the forward path should agree to about 1e-14.
+
+```python
+import numpy as np
+
+def lora_forward(x, W, A, B, scale):
+    return x @ W + scale * ((x @ A) @ B)
+
+def merge_lora(W, A, B, scale):
+    return W + scale * (A @ B)
+
+rng = np.random.default_rng(33)
+x = rng.normal(size=(4, 8))
+W = rng.normal(size=(8, 6))
+A = rng.normal(size=(8, 2))
+B = rng.normal(size=(2, 6))
+scale = 16 / 2
+y = lora_forward(x, W, A, B, scale)
+y_m = x @ merge_lora(W, A, B, scale)
+y_bad = lora_forward(x, W, A, B, 1.0)
+assert np.allclose(y, y_m, atol=1e-12)
+assert abs(y[0, 0] - 10.539376) < 1e-6
+assert np.max(np.abs(y_bad - y_m)) > 10
+```
+
+Tests should also lock shapes: A’s first dimension must equal In, B’s second must equal Out, and the ranks must match, so no one multiplies B@A backwards. The batch rank may be more than one, but the last axis must be In. Do not switch to an (Out, In) Linear layout in the same problem and forget to transpose; that silently adds into the wrong place at merge time. A training check: apply a fixed dropout mask on the side path, then assert that the merged result does not equal the masked forward. For the 4-bit path, a fixture that fake-quantizes then adds should assert that the gap to a pure-float W′ is larger than machine epsilon, as evidence that you must not rewrite 4-bit W in place.
+
+**Follow-ups:** When several LoRAs hang on the same base, when you may fold one of them into W as a dedicated replica, and when you must keep the side path and select A, B per request; if α is written 16 but an implementation uses some rule other than 16/r (some code uses s=α), how a unit test catches that convention gap; whether a bias, if present, is touched at merge time.
+
+**Extended questions:**
+- If someone stores A and B as (r, In) and (Out, r), which transposes belong in forward versus merge, and how do tests stop the two conventions from being mixed?
+- If the inference graph has already compiled W into a fixed-shape kernel, must W′ be recompiled, or do you have to keep the side path?
+- How would you accept a dedicated replica with “the same x, only one extra copy of W in memory, A and B no longer resident,” and still show this does not contradict “do not merge during training”?
+
+**Reasoning:** The goal is a LoRA forward you can assert, and a merge of the side path into W when that is legal. The constraints are that dropout and quantization break the equivalence of “add then multiply” and “multiply then add,” and that the scale must be α/r. So align the two float paths on the same random draw, lock the scale with the dropped-s counterexample, and use a mask plus a fake-quant fixture to mark when rewriting W is forbidden. Accept that y matches y_m, that y[0,0] is 10.539376, and that dropping s makes the max absolute gap larger than 10.
+
+## CODE-034. Implement decomposition, reconstruction, and export for a DoRA (Liu et al., 2024) linear layer. DoRA splits the weight vector of each output into a scalar magnitude and a unit direction; the magnitude is trained on its own, and the direction is updated by a low-rank branch. In the PyTorch layout the weight matrix is (d_out, d_in), and each output is one row. Write three functions: `decompose`, which gets the initial magnitude vector from the pretrained weight; `rebuild`, which computes the effective weight from the pretrained weight, A, B, s, and the magnitude vector; and `export_weight`, which exports the result as a matrix that can directly replace the original linear layer. With the small example d_in = 6, d_out = 4, r = 2, α = 4, assert that the output computed from the exported matrix matches the per-sample computation used during training, and that the length of each row of the exported matrix equals the magnitude vector. If the magnitude always stays at its initial value, how does this layer differ from ordinary LoRA?
+
+**Answer:** The initial magnitude is the L2 norm of each row: m0_i = ‖row i of W0‖₂, giving a vector of length d_out. The effective weight is computed row by row: first form the direction matrix D = W0 + s·B·A, where s = α/r = 4/2 = 2; divide each row of D by that row's length; then multiply back the magnitude m_i of the same row. In matrix form, W′ = diag(m) · diag(1/‖rows of D‖) · D. In the per-sample computation, each input vector first gives W0·x + s·B·(A·x), and then the same normalization and magnitude scaling are applied along the output dimension; because normalization acts only on weight rows and does not depend on the input, the two forms are identical. Export stores W′ and replaces the original weight, so the inference path is the same as an ordinary linear layer, with no extra cost. If the magnitude always equals m0, DoRA is equivalent to pulling each row of the LoRA-updated weight back to its pretrained length: the direction is the same as LoRA's and the length is fixed, so the only difference from LoRA is "length unchanged." The purpose of DoRA is to let the magnitude change independently of the direction.
+
+**Deep dive:** The small example is written in numpy with the row-vector convention and fixed seed 34; the magnitude vector is set by hand to 1.2, 0.9, 1.0, and 1.1 times m0, simulating a magnitude that has been trained:
+
+```python
+import numpy as np
+
+def decompose(W0):
+    """Initial magnitude: L2 norm of each output row, shape (d_out,)."""
+    return np.sqrt((W0 ** 2).sum(axis=1))
+
+def rebuild(W0, A, B, s, m):
+    D = W0 + s * B @ A                       # A: (r, d_in), B: (d_out, r)
+    unit = D / np.sqrt((D ** 2).sum(axis=1, keepdims=True))
+    return m[:, None] * unit
+
+def export_weight(W0, A, B, s, m):
+    return rebuild(W0, A, B, s, m).copy()     # drop-in replacement for the Linear weight
+
+def per_sample(X, W0, A, B, s, m):
+    D = W0 + s * B @ A
+    unit = D / np.sqrt((D ** 2).sum(axis=1, keepdims=True))
+    return (X @ unit.T) * m                  # normalize weights, then scale outputs by m
+
+gen = np.random.default_rng(34)
+d_in, d_out, r, alpha = 6, 4, 2, 4
+W0 = gen.normal(size=(d_out, d_in))
+A = gen.normal(size=(r, d_in)) * 0.5
+B = gen.normal(size=(d_out, r)) * 0.5
+X = gen.normal(size=(3, d_in))
+s = alpha / r
+m0 = decompose(W0)
+m = m0 * np.array([1.2, 0.9, 1.0, 1.1])
+
+W_eff = export_weight(W0, A, B, s, m)
+assert np.allclose(X @ W_eff.T, per_sample(X, W0, A, B, s, m), atol=1e-12)
+assert np.allclose(decompose(W_eff), m, atol=1e-12)
+
+lora = W0 + s * B @ A
+frozen = rebuild(W0, A, B, s, m0)             # magnitude left at its initial value
+for label, W in (("W0", W0), ("LoRA", lora), ("DoRA trained m", W_eff), ("DoRA m = m0", frozen)):
+    print(f"{label:16s}", np.round(decompose(W), 4))
+print("first sample output:", np.round((X @ W_eff.T)[0], 4))
+# B starts at zero and m at m0  ->  effective weight equals W0
+assert np.allclose(rebuild(W0, A, np.zeros_like(B), s, m0), W0)
+```
+
+Printed results: the row lengths of W0 are about [2.9831, 1.0698, 1.5876, 1.8679]; after an ordinary LoRA update they are about [2.7098, 2.0797, 1.8835, 2.1633], with direction and length changing together; DoRA with trained magnitudes gives about [3.5797, 0.9628, 1.5876, 2.0547], the same as the chosen m; DoRA with the magnitude left at its initial value returns to [2.9831, 1.0698, 1.5876, 1.8679]. The first sample's output is about (−0.5918, 1.1123, −2.4332, 0.4856). Both consistency assertions and the initialization assertion pass.
+
+Starting point: when B is zero and m is m0, D = W0, and after normalization each row is multiplied back by its original length, so the effective weight is W0 and training starts from the original model, the same as LoRA.
+
+The axis of normalization is easy to get wrong. The original paper writes the weight as (d_in, d_out) and takes norms over columns; a PyTorch linear layer stores weights as (d_out, d_in), so norms should be taken along `axis=1`. Both mean "one magnitude per output." If you copy "over columns" in the PyTorch layout, you get one magnitude per input; the numbers are wrong but the matrix shape is unchanged, so it is hard to notice. The assertion "each row length of the exported matrix equals m" above is there specifically to check the axis.
+
+Parameter overhead: LoRA adds r·(d_in + d_out) parameters on one matrix, and DoRA adds d_out more for the magnitudes. With d_in = d_out = 4096 and r = 8, LoRA has 65536 and DoRA adds 4096, about 6.25%.
+
+One implementation choice during training: the paper notes that letting the normalization term receive gradients makes the gradient of the low-rank part differ from directly differentiating W′ and increases backpropagation memory, and therefore suggests treating the row lengths in the denominator as constants detached from the computation graph; their values still change with the direction matrix, they just receive no gradient. Inference and export are unaffected.
+
+Whether to adopt it: the paper reports that the way magnitudes and directions change in DoRA is closer to full fine-tuning, and that it is often slightly better than LoRA at the same parameter count, more clearly at small ranks. This is the conclusion of the paper's own experiments; a real project should still compare on its own validation set and count the slower training and more complex implementation.
+
+**Follow-ups:** If dropout is enabled on the direction branch during training, can the exported matrix still represent the training-time computation? When one base model hosts several DoRA adapters, what must be switched besides A and B? If the exported result differs from expectation, how do you tell a wrong normalization axis from a wrong s?
+
+**Extended questions:**
+- If weights are stored as (d_in, d_out), what should axis be in `decompose` and `rebuild`, and how long is the magnitude vector?
+- Explain why `rebuild` returns W0 when B is the zero matrix and m = m0.
+- With d_in = 4096, d_out = 1024, r = 16, how many trainable parameters do LoRA and DoRA have respectively?
+
+**Reasoning:** The goal is an exportable, verifiable DoRA linear layer. There are two key constraints: normalization must run along the direction of "one vector per output," and the magnitude is an independent parameter that should not be implicitly decided by the direction update. The method first gets the initial magnitude from the pretrained weight, then computes the direction matrix D = W0 + s·B·A, normalizes per output, and multiplies by the magnitude. Verify with three checks: the exported matrix matches the per-sample computation, the length of each output vector of the exported matrix equals the magnitude, and with B zero and the magnitude at its initial value the pretrained weight is recovered. Finally, note that with a fixed magnitude it differs from LoRA only in that lengths are pulled back to their original values.

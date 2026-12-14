@@ -1136,3 +1136,113 @@ async def decode_with_topic(gen, classify, n=32, w=2, hi=0.8, lo=0.3):
 - 如何证明首 token 路径上没有 `await classify`：用假分类器 `sleep(50ms)`，TTFT 仍应低于该睡眠？
 
 **推理回答：** 目标是边生成边看偏题，且首包不被分类器拖住。约束是不完整假设分数会翻。所以分类与 decode 并行、用滞回对待翻转，用「先高后低」轨迹验收不停机，用未 await 的首包验收 TTFT。
+
+## CODE-033. 手写 LoRA 前向与合并：y = xW + s·(xA)B，以及 W′ = W + s·AB。给定 In=8、Out=6、r=2、α=16，怎样写函数并用同一组随机数断言两条路输出一致？训练期 dropout 还开着，或 W 以 4-bit 存放时，为什么不能直接改写 W？
+
+**答：** 约定 x 形状为 (B, In)，W 为 (In, Out)，A 为 (In, r)，B 为 (r, Out)，缩放 s=α/r。前向是基座乘一次，再加上低秩旁路 s·(xA)B；合并把 s·AB 写进 W，之后推理只做 xW′，不再单独走 A、B。两式在线性代数上是同一条，`(xA)B = x(AB)`，所以同一组输入上应对齐到数值误差以内。本题 s=16/2=8，不是 16，也不是 1；漏乘 s 再去和已合并的 W′ 比，会差出一个数量级。合并只在推理且旁路是纯线性时合法：训练期 LoRA 路径若还带着 dropout，AB 不能折进 W，否则等价于把随机掩码吃进了权重。W 若以 4-bit 存放，也不能在量化格子上直接做一次加法；要先反量化再加，重新量化会引入误差，或把浮点的 A、B 留在量化基座旁边，推理时仍走旁路。
+
+**深入展开：** 用固定种子写出两条路径并断言。下面这段应在本机直接跑通：无缩放的旁路与合并结果的最大绝对差约为 31.6，说明 s 不能省；合并路径与前向路径应对齐到约 1e-14。
+
+```python
+import numpy as np
+
+def lora_forward(x, W, A, B, scale):
+    return x @ W + scale * ((x @ A) @ B)
+
+def merge_lora(W, A, B, scale):
+    return W + scale * (A @ B)
+
+rng = np.random.default_rng(33)
+x = rng.normal(size=(4, 8))
+W = rng.normal(size=(8, 6))
+A = rng.normal(size=(8, 2))
+B = rng.normal(size=(2, 6))
+scale = 16 / 2
+y = lora_forward(x, W, A, B, scale)
+y_m = x @ merge_lora(W, A, B, scale)
+y_bad = lora_forward(x, W, A, B, 1.0)
+assert np.allclose(y, y_m, atol=1e-12)
+assert abs(y[0, 0] - 10.539376) < 1e-6
+assert np.max(np.abs(y_bad - y_m)) > 10
+```
+
+单测还要锁形状：A 第一维必须等于 In，B 第二维必须等于 Out，r 应对上，免得把 B@A 乘反。批次维可以多于一维，但最后一维必须是 In。不要在题里改用 (Out, In) 的 Linear 存盘布局又忘了转置，那会在合并时静默加错。训练期抽查：给旁路加一个固定的 dropout 掩码再前向，合并结果不得与带掩码的前向相等。4-bit 路径用「先模拟量化再加」的夹具，断言重新量化后与纯浮点 W′ 的差大于机器精度，作为「不能直接改写 4-bit W」的证据。
+
+**后续追问：** 多个 LoRA 要挂在同一基座上时，什么情况下可以预先把其中一个折进 W 做成专用副本，什么情况下必须保持旁路、在请求里选 A、B；α 写成 16 但实现里当成 16/r 以外的规则（有人用 s=α），怎样在单测里把这种约定差抓出来；偏置项若存在，合并时动不动它。
+
+**扩展问题：**
+- 若有人把 A、B 的形状写成 (r, In) 与 (Out, r)，前向和合并各要补哪些转置，单测怎样避免两种约定混用？
+- 推理图已经把 W 编译进固定形状的内核，合并后的 W′ 要不要整核重编，还是必须继续走旁路？
+- 怎样用「同一 x，合并前后显存里只多出 W 的一份拷贝、不再常驻 A、B」来验收专用副本，并证明这和训练期不可合并不冲突？
+
+**推理回答：** 目标是写出可断言的 LoRA 前向，并在合法时把旁路折进 W。约束是 dropout 和量化会打破「先加再乘」与「先乘再加」的等价，缩放也必须是 α/r。所以用同一组随机数对准两条浮点路径，用漏乘 s 的反例锁住缩放，再用带掩码和假量化夹具标明何时禁止改写 W。验收看 y 与 y_m 对齐、y[0,0] 为 10.539376，以及漏乘 s 时最大绝对差大于 10。
+
+## CODE-034. 实现 DoRA（Liu 等，2024）线性层的分解、重构与导出。DoRA 把每个输出对应的权重向量拆成一个标量幅度和一条单位方向，幅度单独训练，方向由低秩旁路更新。在 PyTorch 布局下权重矩阵是 (d_out, d_in)，每个输出是一行。请写三个函数：`decompose` 从预训练权重得到初始幅度向量；`rebuild` 由预训练权重、A、B、s 和幅度向量算出有效权重；`export_weight` 把结果导出成可直接替换原线性层的矩阵。用 d_in=6、d_out=4、r=2、α=4 的小例子，断言导出矩阵算出的输出与训练时逐样本计算的输出一致，且导出矩阵各行的长度等于幅度向量。若幅度始终停在初始值，这个层与普通 LoRA 有何不同？
+
+**答：** 初始幅度取每一行的 L2 范数：m0_i = ‖W0 的第 i 行‖₂，得到长度 d_out 的向量。有效权重按行计算：先得到方向矩阵 D = W0 + s·B·A，其中 s = α/r = 4/2 = 2；再把 D 的每一行除以该行的长度，最后乘回同一行的幅度 m_i。写成矩阵形式就是 W′ = diag(m) · diag(1/‖D 的各行‖) · D。逐样本计算时，对每个输入向量先算 W0·x + s·B·(A·x)，再按输出维做同样的归一化和幅度缩放；因为归一化只作用在权重行上、与输入无关，两种写法相同。导出就是把 W′ 存下来替换原权重，推理路径与普通线性层一样，没有额外开销。若幅度一直等于 m0，DoRA 相当于把 LoRA 更新后的每一行重新拉回预训练时的长度：方向与 LoRA 相同，长度被固定，所以它和 LoRA 的区别只剩「长度不变」这一条；DoRA 的作用是让幅度能独立于方向变化。
+
+**深入展开：** 小例子用 numpy 写成行向量约定，随机种子固定为 34；幅度向量人为设成 m0 的 1.2、0.9、1.0、1.1 倍，模拟幅度已经训练过：
+
+```python
+import numpy as np
+
+def decompose(W0):
+    """Initial magnitude: L2 norm of each output row, shape (d_out,)."""
+    return np.sqrt((W0 ** 2).sum(axis=1))
+
+def rebuild(W0, A, B, s, m):
+    D = W0 + s * B @ A                       # A: (r, d_in), B: (d_out, r)
+    unit = D / np.sqrt((D ** 2).sum(axis=1, keepdims=True))
+    return m[:, None] * unit
+
+def export_weight(W0, A, B, s, m):
+    return rebuild(W0, A, B, s, m).copy()     # drop-in replacement for the Linear weight
+
+def per_sample(X, W0, A, B, s, m):
+    D = W0 + s * B @ A
+    unit = D / np.sqrt((D ** 2).sum(axis=1, keepdims=True))
+    return (X @ unit.T) * m                  # normalize weights, then scale outputs by m
+
+gen = np.random.default_rng(34)
+d_in, d_out, r, alpha = 6, 4, 2, 4
+W0 = gen.normal(size=(d_out, d_in))
+A = gen.normal(size=(r, d_in)) * 0.5
+B = gen.normal(size=(d_out, r)) * 0.5
+X = gen.normal(size=(3, d_in))
+s = alpha / r
+m0 = decompose(W0)
+m = m0 * np.array([1.2, 0.9, 1.0, 1.1])
+
+W_eff = export_weight(W0, A, B, s, m)
+assert np.allclose(X @ W_eff.T, per_sample(X, W0, A, B, s, m), atol=1e-12)
+assert np.allclose(decompose(W_eff), m, atol=1e-12)
+
+lora = W0 + s * B @ A
+frozen = rebuild(W0, A, B, s, m0)             # magnitude left at its initial value
+for label, W in (("W0", W0), ("LoRA", lora), ("DoRA trained m", W_eff), ("DoRA m = m0", frozen)):
+    print(f"{label:16s}", np.round(decompose(W), 4))
+print("first sample output:", np.round((X @ W_eff.T)[0], 4))
+# B starts at zero and m at m0  ->  effective weight equals W0
+assert np.allclose(rebuild(W0, A, np.zeros_like(B), s, m0), W0)
+```
+
+打印结果：W0 各行长度约 [2.9831, 1.0698, 1.5876, 1.8679]；普通 LoRA 更新后约 [2.7098, 2.0797, 1.8835, 2.1633]，方向和长度一起变；训练过幅度的 DoRA 约 [3.5797, 0.9628, 1.5876, 2.0547]，与设定的 m 相同；幅度停在初始值的 DoRA 回到 [2.9831, 1.0698, 1.5876, 1.8679]。第一个样本的输出约 (−0.5918, 1.1123, −2.4332, 0.4856)。两条一致性断言和初始化断言都通过。
+
+起点：B 置零、m 取 m0 时，D = W0，归一化后每行乘回原来的长度，有效权重就是 W0，所以训练从原模型出发，这一点与 LoRA 相同。
+
+方向容易写错的地方是归一化的轴。原论文把权重记成 (d_in, d_out) 并按列取范数；PyTorch 的线性层权重是 (d_out, d_in)，应沿 `axis=1` 取范数。两者都表示「每个输出配一个幅度」。若在 PyTorch 布局下照搬「按列」，就变成每个输入配一个幅度，数值错了，但矩阵形状不变，不容易被发现，所以上面用「导出矩阵各行长度等于 m」这条断言专门检查轴向。
+
+参数开销：LoRA 在一个矩阵上增加 r·(d_in + d_out) 个参数，DoRA 另外增加 d_out 个幅度。以 d_in = d_out = 4096、r = 8 为例，LoRA 为 65536 个，DoRA 多 4096 个，约 6.25%。
+
+训练时的一个实现选择：论文指出，归一化项参与求导会让低秩部分的梯度不同于直接对 W′ 求导，并增加反向传播显存，因此建议把分母中的行长度当作常数，从计算图中 detach；它的数值仍随方向矩阵变化，只是不接收梯度。推理和导出不受影响。
+
+是否采用：论文报告 DoRA 中幅度与方向的变化方式更接近全量微调，同等参数量下往往略优于 LoRA，秩较小时更明显。这是论文自身实验的结论，实际项目仍需在自己的验证集上比较，并把训练变慢、实现更复杂算进去。
+
+**后续追问：** 训练阶段方向旁路上开着 dropout 时，导出矩阵还能代表训练时的计算吗？同一底座挂多个 DoRA 适配器，切换时除了 A、B 还要切换什么？导出结果与预期不符时，怎样判断是归一化轴写错还是 s 用错？
+
+**扩展问题：**
+- 若权重按 (d_in, d_out) 存放，`decompose` 和 `rebuild` 中的 axis 应改成什么，幅度向量长度是多少？
+- 说明 B 为零矩阵、m = m0 时，`rebuild` 的返回值为什么等于 W0。
+- d_in = 4096、d_out = 1024、r = 16 时，LoRA 和 DoRA 的可训练参数分别是多少？
+
+**推理回答：** 目标是得到一个能导出、能验证的 DoRA 线性层。关键约束有两条：归一化必须沿着「每个输出一个向量」的方向做；幅度是独立参数，不应被方向更新隐含决定。做法是先由预训练权重得到初始幅度，再按 D = W0 + s·B·A 求方向矩阵、逐输出归一化、乘幅度。验证用三条：导出矩阵与逐样本计算输出一致，导出矩阵各输出向量的长度等于幅度，B 为零且幅度为初始值时回到预训练权重。最后说明幅度固定时它与 LoRA 只差在长度被拉回原值。

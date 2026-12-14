@@ -533,3 +533,95 @@ Accept on two numbers: non-pad, non-ignored response tokens per second, and a le
 - When a single sample exceeds 2048, which constraint does packing, truncation, or raising max length hit first?
 
 **Reasoning:** The goal is a width-2048 GEMM spent on real response tokens, a conditional that is still "this prompt, this response," and a position phase that matches a live request starting at 0. Block-diagonal causal attention, position ids restarted per sample, and loss only on response tokens (including the end-of-turn id) are three separate switches. Fill rate sets useful tokens/sec. Whether steps/sec fall depends on whether pad used to participate in the FFN. A sample that already fills 2048 gets nothing from packing. Accept on response tokens per second and a cross-sample leakage probe, not on optimizer steps per second.
+
+## TRAIN-034. The same SFT config moves from "batch 16 on one GPU" to "micro-batch 4 × gradient accumulation 4". Samples are variable-length conversations with loss only on response tokens, and now neither the loss curve nor downstream scores match. Why is "take a token mean inside each micro-batch, then average over the 4 accumulation steps" not the token mean of the big batch? How large is the error, which way does it push the model, and what should the denominator be under 8-GPU DDP?
+
+**Answer:** The intended objective is the average loss over all non-ignored tokens in the accumulation window: L = Σ_j ℓ_j / N, where N is the number of response tokens in the window. The common code computes Σ_{j∈i} ℓ_j / n_i per micro-batch, divides by the number of accumulation steps G, and adds up; that gives each token in micro-batch i a weight of 1/(G·n_i), while the correct weight is 1/N. The two agree only when every n_i is equal. Example: four micro-batches with 1200, 300, 80, and 420 response tokens, N = 2000, G = 4. The correct weight is 1/2000; under the naive code the four groups get 0.417, 1.667, 6.25, and 1.19 times the correct weight, so one token in the 80 group counts as much as 15 tokens in the 1200 group. The error is not only a scale: the gradient direction changes too. Tokens from short-response micro-batches are over-weighted and those from long responses under-weighted, so the model fits the short-response samples harder, and the loss curve jitters with each step's length mix. The fix is to count the total non-ignored tokens N in the window (and across all GPUs) first, have each micro-batch backpropagate Σ ℓ_j / N, and then the gradient after G steps is identical to eating the whole window at once. DDP averages over W GPUs in the all-reduce by default, so if every GPU divides by the global N you must also multiply by W (or divide by N/W on each GPU), or the gradient is W times too small.
+
+**Deep dive:** Run the equivalence instead of arguing it. The code below uses a linear model with one squared loss per token and compares three versions:
+
+```python
+import numpy as np
+rng = np.random.default_rng(1)
+counts = [1200, 300, 80, 420]              # non-ignored tokens per micro-batch
+X = [rng.standard_normal((n, 4)) for n in counts]
+Y = [rng.standard_normal(n) for n in counts]
+w = np.zeros(4)
+def grad_sum(x, y):                         # d/dw of sum over tokens of 0.5*(x@w - y)^2
+    return x.T @ (x @ w - y)
+N = sum(counts)
+full = grad_sum(np.vstack(X), np.concatenate(Y)) / N        # one big batch, token mean
+naive = sum(grad_sum(x, y) / len(y) for x, y in zip(X, Y)) / len(counts)
+fixed = sum(grad_sum(x, y) / N for x, y in zip(X, Y))       # divide by window total
+assert np.allclose(fixed, full)
+assert not np.allclose(naive, full)
+cos = naive @ full / np.linalg.norm(naive) / np.linalg.norm(full)
+print("naive vs full cosine", round(float(cos), 4))
+```
+
+In this fixed-seed toy, the cosine between the naive gradient and the full-batch gradient is only about 0.59: it is not "the learning rate is off by a factor"; it is walking in another direction. In real SFT a micro-batch's n_i depends on how long those conversations' responses are, and a several-fold spread is common. Packing into full rows only makes total tokens similar; the share of ignored prompt tokens still varies, so n_i still differ.
+
+When the naive code happens to be right: fixed-length pretraining rows with loss at every position give every micro-batch the same n_i. That is why the same code looks fine in pretraining and only breaks on SFT or preference data with loss on responses only. In 2024 an open-source training library shipped a widely discussed fix for exactly this, and the symptom was "loss is higher with gradient accumulation than without, and more so with longer accumulation."
+
+Three engineering changes. First, the denominator must be known in advance: before the forward pass of the window's first micro-batch, pull the labels of all G micro-batches and count non-ignored tokens; on multiple GPUs, all-reduce that integer (one scalar, negligible cost). Second, accumulate loss sums in fp32 so long sums do not lose precision in bf16. Third, log loss as Σ(loss sums) / Σ(token counts), not a mean of micro-batch means, or the curve itself lies.
+
+One separate choice must also be explicit: per-token or per-sample averaging. Per-sample averaging takes a mean inside each conversation and then averages across samples, so every conversation weighs the same and a single token in a long response weighs less. Either can be a reasonable objective, but it must be the same objective with and without accumulation and multi-GPU. Acceptance is direct: same data, same initial weights, run one step as batch 16 and one step as 4×4 accumulation, and compare the gradients (or updated weights); the difference should be at numerical-noise level.
+
+Gradient clipping happens once, after accumulation and the all-reduce, on the full gradient. After you change normalization the gradient-norm scale may differ from before, so revisit the clipping threshold instead of copying the old config.
+
+**Follow-ups:** The window's token count has to be known in advance; what do you do when the data loader is streaming and cannot see the later micro-batches? How must per-sample averaging be written to stay equivalent under accumulation and multi-GPU? Do sequence-pair objectives such as DPO have the same class of problem?
+
+**Extended questions:**
+- With groups of 1200, 300, 80, and 420, write each token's weight under the naive code, window-total normalization, and per-sample averaging.
+- With 8-GPU DDP and 4 accumulation steps per GPU, write the number each GPU's loss should be divided by, and explain how DDP's gradient averaging changes it.
+- With only logs and no code access, how would two short experiments tell you whether a training framework has this bug?
+
+**Reasoning:** The objective comes before the implementation: first write down that you want the average loss over all response tokens in the window, then check the actual weight each code path gives every token. The naive weight varies with the token count inside each micro-batch and matches the objective only when all n_i are equal, so the problem shows up only on variable-length data with ignored labels. The fix replaces the denominator with the token total across the whole window and all GPUs, plus the factor W from DDP averaging. Accept on "one accumulated step equals one non-accumulated step," not on whether the loss curve looks nice.
+
+## TRAIN-035. The same pretraining script runs stably on GPUs that support bf16. Moved to older GPUs suited only to fp16 mixed precision, without loss scaling many gradients become 0 and the loss barely drops. How many bits do fp16 and bf16 use for the exponent and for the mantissa? Why does fp16 training usually need loss scaling while bf16 usually does not? What does a gradient of 1×10⁻⁸ become in fp16? Also, a weight of 1.0 is decreased by 0.001 per step for 1000 steps; what do you get if the updates accumulate directly on the bf16 weight, and why does mixed precision keep an fp32 master copy of the weights?
+
+**Answer:** fp16 has 1 sign bit, 5 exponent bits, and 10 mantissa bits; bf16 has 1 sign bit, 8 exponent bits, and 7 mantissa bits. bf16 has as many exponent bits as fp32, so its range is close to fp32 (smallest normal about 1.18×10⁻³⁸), and the small gradients common in training do not underflow; the cost is a 7-bit mantissa, so the gap between neighboring representable numbers is larger. fp16 has a 10-bit mantissa and higher precision, but only 5 exponent bits: the smallest normal is about 6.10×10⁻⁵ and the smallest subnormal about 5.96×10⁻⁸, so many small gradients become exactly 0. Loss scaling multiplies the loss by a scale factor S before backpropagation, which multiplies all gradients by S and moves them into the range fp16 can represent; the gradients are divided by S again before the optimizer update. A gradient of 1×10⁻⁸ is below the smallest fp16 subnormal and becomes 0 when cast to fp16; bf16 stores it as about 1.001×10⁻⁸. For the second question: in bf16, neighboring numbers near 1.0 are 2⁻⁷ = 0.0078125 apart, and 0.001 is less than half that gap, 0.00390625, so 1.0 − 0.001 rounds back to 1.0. Over 1000 steps every update is rounded away and the result is still 1.0, while the true value should be 0.0. Mixed precision therefore keeps fp32 master weights: small updates accumulate in fp32, and the weights are cast to bf16 or fp16 only for the forward and backward passes.
+
+**Deep dive:** Verify with numpy's fp16 and a small function that rounds fp32 to bf16 precision:
+
+```python
+import numpy as np
+
+def to_bf16(x):
+    """Round float32 to bfloat16 precision, round-to-nearest-even; returns float32."""
+    u = np.asarray(x, dtype=np.float32).view(np.uint32)
+    rounded = u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))
+    return (rounded & np.uint32(0xFFFF0000)).view(np.float32)
+
+for g in (1e-8, 3e-8):
+    print(g, "fp16:", float(np.float16(g)), "bf16:", float(to_bf16(g)))
+with np.errstate(over="ignore"):
+    print("70000 -> fp16:", float(np.float16(70000.0)), "bf16:", float(to_bf16(70000.0)))
+
+w16, w32 = np.float32(1.0), np.float32(1.0)
+for _ in range(1000):
+    w16 = to_bf16(w16 - np.float32(0.001))
+    w32 = np.float32(w32 - np.float32(0.001))
+master = np.float32(1.0)
+for _ in range(1000):
+    master = np.float32(master - np.float32(0.001))
+print("bf16 weight:", float(w16), "fp32:", float(w32), "fp32 master then cast:", float(to_bf16(master)))
+assert float(np.float16(1e-8)) == 0.0 and float(w16) == 1.0
+```
+
+Output: 1e-8 is 0.0 in fp16 and about 1.0012×10⁻⁸ in bf16; 3e-8 is rounded in fp16 to the smallest subnormal, about 5.96×10⁻⁸, so it is no longer the original value, while bf16 keeps about 3.0035×10⁻⁸. 70000 exceeds the fp16 maximum of 65504 and becomes inf, while bf16 gives about 70144. After 1000 steps the bf16 weight is still 1.0, and the fp32 accumulation is about 9.32×10⁻⁶ (0.001 itself is not exactly representable, so it is not exactly 0); accumulating in an fp32 master and then casting to bf16 gives about 9.30×10⁻⁶, so the updates are not lost.
+
+Two ways to do loss scaling. Static scaling picks one S and skips the step if inf or NaN appears. Dynamic scaling doubles S after a number of consecutive steps without overflow, and skips the update and halves S whenever gradients contain inf or NaN. If S is too large, the scaled gradients overflow; if S is too small, small gradients still underflow, which is why it is adjusted dynamically. In either case, gradient clipping and optimizer-state updates happen after dividing by S, in fp32.
+
+Keep range and precision separate. bf16 fixes range: more exponent bits mean less overflow and underflow, so loss scaling is usually unnecessary. bf16 does not fix precision: it has 3 fewer mantissa bits, and near 1 its gap is 8 times that of fp16, one reason fp32 master weights are needed. fp16 has better precision but a narrow range, so the older GPUs above need loss scaling. Both formats take 2 bytes per number, so memory use is the same.
+
+A few easy mix-ups: the optimizer's first and second moments are usually stored in fp32 too, for the same reason of accumulating small quantities; reductions (such as LayerNorm mean and variance, or softmax) are often computed in fp32; TF32 is a compute format for matrix multiplies with a 10-bit mantissa and an 8-bit exponent, not a storage format. To tell whether a run has a precision problem, compare the first few steps of loss and gradient norm on the same batch in fp32, rather than only looking at the final curve.
+
+**Follow-ups:** If dynamic loss scaling keeps halving, what does that say about the gradient distribution, and where would you look first? Is a gradient norm that suddenly becomes inf in bf16 training the same kind of problem as fp16 gradients underflowing to 0? If the fp32 master weights are removed and bf16 weights and bf16 optimizer states are used directly, what usually breaks first?
+
+**Extended questions:**
+- Write the sign, exponent, and mantissa bit counts of fp16 and bf16, and give the order of magnitude of each smallest normal.
+- For a gradient of 3×10⁻⁸, how large must the scale S be at minimum for it to exceed the smallest fp16 normal, 6.10×10⁻⁵?
+- A bf16 weight is 1.0 and is instead increased by 0.001 per step for 1000 steps. What is the result, and why?
+
+**Reasoning:** The goal is to explain why the same script behaves differently in the two 16-bit formats. The constraint is that 16 bits must be split between exponent and mantissa: fp16 favors precision with a narrow range, bf16 favors range with coarse precision. First use the bit widths to decide whether small gradients underflow, which shows fp16 needs loss scaling and bf16 usually does not; then use the gap near 1.0 to show that bf16 swallows small updates, which is why fp32 master weights are kept. Verify with concrete numbers: 1×10⁻⁸ is 0 in fp16, and 1000 bf16 updates of 0.001 leave the weight at 1.0.
