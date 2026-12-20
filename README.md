@@ -43,6 +43,6 @@ Each question is organized in five layers:
 
 ## 许可证 / License
 
-本项目采用 MIT 许可证，详见 [LICENSE](LICENSE)。
+本项目采用 MITNC-1.0 许可证，详见 [LICENSE](LICENSE)。
 
-This project is licensed under the MIT License; see [LICENSE](LICENSE).
+This project is licensed under MITNC-1.0; see [LICENSE](LICENSE).
