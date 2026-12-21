@@ -441,3 +441,51 @@ Limits: binary signals are cheap, but a thumbs-up may come from a polite tone ra
 - Write the shifted estimate of z0 and explain why it takes max(0, ·).
 
 **Reasoning:** The goal is to align a model using only thumbs-up and thumbs-down data. The constraint is that there are no paired answers for the same prompt, so DPO's difference loss cannot be computed directly. KTO replaces the other answer with the reference point z0: the loss gets smaller when desirable examples have reward above z0 and undesirable ones have reward below z0. First confirm that the data fits binary feedback, then compute each example's implicit reward and loss from the formula, set λ_D and λ_U from the class ratio, and explain how z0 is estimated. Accept the answer if the three examples' numbers are right and it explains why the desirable example C has a larger loss.
+
+## ALIGN-028. Preference pairs are already available, but a 24GB card cannot also hold a reference model, and you do not want an extra supervised loss on the chosen answer. SimPO (Meng et al., 2024) uses no reference model and defines the reward as the length-normalized average log probability: r(x, y) = (β / |y|) · log π_θ(y|x). The loss is −log σ(r(x, y_w) − r(x, y_l) − γ). Let β = 2 and γ = 1. The chosen sequence log probability is −20 with length 40; the rejected sequence log probability is −15 with length 10. What are the two average log probabilities, the SimPO rewards, the margin, and the loss? If the un-normalized sequence log probabilities are used as rewards by mistake, how does the preference direction reverse? When both lengths are 20 and the log probabilities are −12 and −24, what is the loss? How does this differ from DPO, and from a reference-free loss that adds chosen negative log-likelihood to an odds ratio?
+
+**Answer:** The SimPO reward is the average log probability times β, not the sequence log probability itself, and it does not subtract a reference model. The chosen average log probability is −20/40 = −0.5, so r_w = 2×(−0.5) = −1.0; the rejected average log probability is −15/10 = −1.5, so r_l = 2×(−1.5) = −3.0. The margin is r_w − r_l − γ = −1.0 − (−3.0) − 1 = 1.0, and the loss −log σ(1.0) ≈ 0.3133. If the un-normalized sequence log probabilities are used by mistake, r_w = 2×(−20) = −40 and r_l = 2×(−15) = −30, the margin becomes −40 − (−30) − 1 = −11, and the loss is about 11.0000: the rejected answer looks better because it is shorter and its sequence log probability is less negative, so the optimization direction reverses. Equal-length control: both lengths are 20, the average log probabilities are −12/20 = −0.6 and −24/20 = −1.2, the rewards are −1.2 and −2.4, the margin is 0.2, and the loss −log σ(0.2) ≈ 0.5981. Compared with DPO: DPO uses the log ratio of the policy against a reference model as the implicit reward and must keep a frozen reference model resident; SimPO drops the reference model, uses the length-normalized average log probability, and subtracts a target margin γ from the gap. Compared with a reference-free loss that adds chosen negative log-likelihood to an odds ratio: the latter still keeps an explicit supervised term that raises the chosen probability, while the original SimPO loss has only the preference margin and uses γ to require the chosen average log probability to exceed the rejected one by a gap. Length normalization is there to avoid the length bias in which a longer sentence has a more negative sequence log probability and is therefore always treated as worse.
+
+**Deep dive:** The three losses can be run directly:
+
+```python
+import math
+
+def sigmoid(z):
+    return 1.0 / (1.0 + math.exp(-z))
+
+def simpo_loss(sum_logp_w, len_w, sum_logp_l, len_l, beta=2.0, gamma=1.0, length_norm=True):
+    if length_norm:
+        r_w = beta * (sum_logp_w / len_w)
+        r_l = beta * (sum_logp_l / len_l)
+    else:
+        r_w = beta * sum_logp_w
+        r_l = beta * sum_logp_l
+    margin = r_w - r_l - gamma
+    return r_w, r_l, margin, -math.log(sigmoid(margin))
+
+print(simpo_loss(-20.0, 40, -15.0, 10))
+print(simpo_loss(-20.0, 40, -15.0, 10, length_norm=False))
+print(simpo_loss(-12.0, 20, -24.0, 20))
+rw, rl, margin, loss = simpo_loss(-20.0, 40, -15.0, 10)
+assert abs(rw + 1.0) < 1e-12 and abs(rl + 3.0) < 1e-12
+assert abs(margin - 1.0) < 1e-12 and abs(loss - 0.3132616875182228) < 1e-12
+assert simpo_loss(-20.0, 40, -15.0, 10, length_norm=False)[2] == -11.0
+```
+
+The first line is the length-normalized rewards, the margin 1.0, and the loss about 0.3133; the second line is the un-normalized case, with margin −11 and loss about 11; the third line is the equal-length control, with loss about 0.5981.
+
+Why divide by length. The sequence log probability of an autoregressive model is the sum of token log probabilities, and a longer sentence usually has a more negative sum. If chosen answers are systematically longer than rejected ones, an un-normalized reward penalizes chosen answers, and preference optimization learns to write shorter text rather than correct text. SimPO uses the average log probability, so the comparison is how credible each token is, and length itself no longer enters the reward directly. γ is the target margin: even if r_w is already slightly above r_l, the loss keeps pushing the gap until the lead exceeds γ. β scales the difference of average log probabilities; if β is too large, the sigmoid saturates and the gradient shrinks.
+
+In implementation, log π_θ(y|x) sums only answer tokens; prompt tokens do not enter |y| or the log probability. Length is the number of answer tokens, not characters, and prompt length is not counted. Without a reference model, the memory bill drops one frozen copy of the weights and its forward pass, but the DPO-style anchor that keeps the policy near the reference is also gone. During training, watch average log probability, output length, and stand-in measures of drift from the SFT checkpoint (length and refusal rate), so the model cannot drive the loss down by crushing the rejected probability while also crushing fluency.
+
+Boundaries against neighboring methods: the DPO implicit reward is β log(π_θ/π_ref); if an answer is already common under the reference model, a high policy probability does not automatically yield a large reward. SimPO has no such term; the reward looks only at the current policy’s own average log probability. KTO handles unpaired desirable/undesirable labels, not the paired preferences in this question. If the task can be scored automatically, paired preferences are not required first. For evaluation, do not look only at training loss: look at pairwise accuracy, whether average length collapses, and task accuracy on held-out prompts.
+
+**Follow-ups:** If γ is changed from 1 to 0, what does the first loss become, and does training still require the gap to open? If the labeled preferences themselves favor longer answers, can length normalization also erase that preference? Without a reference model, how do you detect that the policy has already drifted too far from the SFT checkpoint?
+
+**Extended questions:**
+- Change β to 1 and recompute the two rewards, the margin, and the loss for the first pair.
+- Change the chosen length to 10 while keeping its sequence log probability at −20, leave the rejected answer unchanged, and say which reward is higher after length normalization.
+- Write the sign of the SimPO loss gradient with respect to r_w, and explain how the gradient shrinks after the margin is already larger than γ.
+
+**Reasoning:** The goal is to update the policy from paired preferences when a reference model does not fit. The constraint is that sequence log probability grows more negative with length, so using it directly as a reward prefers short answers. First compute both average log probabilities and SimPO rewards, and check that the margin subtracts γ; then use un-normalized sequence log probabilities as a counterexample and see whether the preference direction reverses. Then separate this from DPO’s reference model and from a reference-free loss that still has a chosen supervised term. Accept the answer if the first loss is about 0.3133, the un-normalized counterexample has margin −11, and the equal-length control has loss about 0.5981.

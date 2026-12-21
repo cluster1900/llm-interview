@@ -814,3 +814,49 @@ Limits: it targets attention that spreads weight onto irrelevant tokens, and the
 - Why is the differential output scaled by (1 − λ_init) afterwards rather than by (1 − λ)?
 
 **Reasoning:** The goal is to understand what "subtracting two attention maps" actually changes. The constraint is that softmax outputs are non-negative and sum to 1, so a single map can only compute a weighted average; after subtraction, weights can be negative and the sum becomes 1 − λ, so the output is no longer a convex combination and a per-head normalization must follow. First compute both maps and the differential weights from the given scores, and check that the sum equals 1 − λ and that negative values appear; then use "two sets of Q, two sets of K, V width 2d, half as many heads" to verify parameter count and KV cache; finally note that this is a structural change that cannot directly replace a trained model. Accept the answer if the weight sum, the negative weights, and the parameter alignment are all computed correctly.
+
+## ARCH-049. Gemma 2 (Google, 2024) soft-caps scores before attention softmax and again before sampling the final vocabulary logits: z′ = c · tanh(z / c). Attention uses c = 50 and the final logits use c = 30. One row of attention scores already divided by √d is [80, 70, 20, 0], and one row of final logits is [45, 28, 12, 3]. What are the values after capping, and how does softmax change relative to the uncapped row? When the scores are only [12, 8, 3, 1] the distribution barely moves — what is the cap protecting against? Is this the same thing as dividing by √dₖ? Can a trained model whose graph does not include this layer add it at inference time?
+
+**Answer:** Soft-capping sends each score through tanh, so the output stays inside (−c, c). When the absolute value is much smaller than c, tanh(z/c) ≈ z/c and therefore z′ ≈ z; when the absolute value approaches or exceeds c, tanh saturates and z′ approaches ±c and stops growing. For attention scores [80, 70, 20, 0] with c = 50, the capped values are about [46.0834, 44.2676, 18.9974, 0.0000]. Uncapped softmax is about [0.999955, 0.000045, 0, 0], putting almost all mass on the first position; after capping it is about [0.8601, 0.1399, 0, 0], and the second position recovers about 0.14 of the mass. For final logits [45, 28, 12, 3] with c = 30, the capped values are about [27.1544, 21.9643, 11.3985, 2.9900]; uncapped softmax is almost [1, 0, 0, 0], and after capping it is about [0.9945, 0.0055, 0, 0], so the top probability drops from almost 1 to about 0.9945. As a control, scores [12, 8, 3, 1] with c = 50 become about [11.7748, 7.9324, 2.9964, 0.9999], and softmax only moves from about [0.9819, 0.0180, 0.0001, 0] to about [0.9788, 0.0210, 0.0002, 0]. So the cap protects against saturation and overflow once scores have already exploded into the tens or hundreds; it is not rewriting attention at ordinary scale. Dividing by √dₖ pulls the variance of the dot product back to the scale used early in training, as a function of head width. Soft-capping is a width-independent ceiling applied after the scores have already been computed. The two can be used together. Because the forward nonlinearity changes, a trained model without this layer should not have the cap inserted at inference time: both the attention maps and the vocabulary distribution would leave the computation used in training. The weights need to be fit again with the cap in the forward pass, and then re-accepted.
+
+**Deep dive:** The three rows can be computed in plain Python:
+
+```python
+import math
+
+def softmax(zs):
+    peak = max(zs)
+    weights = [math.exp(v - peak) for v in zs]
+    total = sum(weights)
+    return [w / total for w in weights]
+
+def softcap(zs, cap):
+    return [cap * math.tanh(v / cap) for v in zs]
+
+attn = [80.0, 70.0, 20.0, 0.0]
+final = [45.0, 28.0, 12.0, 3.0]
+mild = [12.0, 8.0, 3.0, 1.0]
+print([round(v, 4) for v in softcap(attn, 50.0)], [round(v, 6) for v in softmax(attn)], [round(v, 4) for v in softmax(softcap(attn, 50.0))])
+print([round(v, 4) for v in softcap(final, 30.0)], [round(v, 6) for v in softmax(final)], [round(v, 4) for v in softmax(softcap(final, 30.0))])
+print([round(v, 4) for v in softcap(mild, 50.0)], [round(v, 4) for v in softmax(mild)], [round(v, 4) for v in softmax(softcap(mild, 50.0))])
+assert all(abs(v) < 50.0 for v in softcap(attn, 50.0))
+assert softmax(softcap(attn, 50.0))[1] > 0.13
+assert abs(softmax(softcap(mild, 50.0))[0] - softmax(mild)[0]) < 0.01
+```
+
+The first line lists the capped attention scores, the uncapped distribution, and the capped distribution; the second line does the same for the final logits; the third line is the mild row, where the top probability changes by less than 0.01.
+
+Implementation notes: the cap sits after the mask and before softmax. Positions that the causal mask set to −∞ must not go through tanh, otherwise −∞ becomes −c and the model can see future tokens. The final-logit cap sits after the LM head and before temperature scaling and sampling; if temperature is applied first, the same c no longer means the same thing when temperature changes. The public Gemma 2 (2024) configuration uses 50 for attention and 30 for the final logits; use those orders of magnitude in an interview, and do not present them as defaults for every model.
+
+How this differs from √dₖ scaling: the variance of the dot product grows with head width, so √dₖ is a scale correction used from the start of training. Soft-capping handles scores that keep growing later in training or on long context, when softmax collapses to one-hot again and low precision can overflow to inf. √dₖ without a cap does not stop that later explosion; a cap without √dₖ still leaves ordinary-width scores at the wrong scale. The two are not substitutes.
+
+Numerically, when |z| ≪ c the derivative is close to 1 and gradients pass through almost unchanged; when |z| approaches c the derivative of tanh is close to 0, so oversized scores receive almost no gradient, which is one reason the cap can stabilize training. For acceptance, check three things together: every capped score has absolute value below c, masked positions are still −∞, and the distribution on mild scores is almost unchanged.
+
+**Follow-ups:** If the attention cap is changed from 50 to 30, does softmax on [80, 70, 20, 0] become flatter or sharper? If the final logits have already been divided by temperature T = 0.7, should the cap sit before or after temperature? On long context only a few positions explode; can the cap also wipe out the distinction among those positions?
+
+**Extended questions:**
+- Change the attention scores to [55, 50, 45, 10], compute softmax with and without a c = 50 cap, and show how mass returns to the second and third positions.
+- Write the approximation of z′ when |z| ≪ c and the limit of z′ as z → ∞, and explain why this is a soft cap rather than a hard clip.
+- For a released model without soft-capping, if the cap c = 50 is inserted only in the inference graph, which two probes show that the distribution has shifted, rather than looking only at perplexity?
+
+**Reasoning:** The goal is to say which piece of the computation soft-capping changes, and which kind of score explosion it stops. The constraint is that softmax is extremely sensitive to score gaps, so scores in the tens or hundreds collapse to one-hot. First cap the scores in the prompt with z′ = c · tanh(z / c) and compare the distribution before and after; then use the mild row to show that ordinary scale is almost unchanged; then separate this from √dₖ scaling: one corrects variance by head width, the other puts a ceiling on scores that have already been computed. Finally note that this is a nonlinearity in the architecture and should not be inserted into an old model at inference time. Accept the answer if the four capped attention scores, the two distributions, and the nearly unchanged mild distribution are all correct.

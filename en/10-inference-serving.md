@@ -896,3 +896,49 @@ assert 0.40 / 0.25 == 1.6
 - If the same weights are stored in fp8 on a single card with no EP, which decode degradation do you still worry about, and what do you measure?
 
 **Reasoning:** The goal is to get MoE serving memory and interconnect right, not to analogize from the active-parameter count to a dense model. All experts must be resident; communication and synchronization follow the chosen experts’ locations; TPOT tracks the slowest expert rank. Sum parameters from the published widths, report the full, active, and EP-shard bills, get all-to-all as tokens × 2 × k × d × 2 bytes for one layer and multiply by 32 layers for one full forward pass, and measure hot experts by selection share rather than request count. Accept when a card actually holds the working set plus KV, and when TPOT at the hot-expert peak is in budget—not when a “~13B” marketing line looks cheap.
+
+## SERVE-063. A 7B model needs weight-side INT4 to fit on an edge card, but after symmetric quantization that takes the scale from the tensor-wide maximum absolute value, copying of clause numbers gets clearly worse. AWQ (Lin et al., 2023) observes that the effect of a weight quantization error on the output is multiplied by the activation of that channel, so channels with large activations are more salient; rather than keeping about 1% of salient weights in mixed precision, scale those channels’ weights by s, divide the activations by s, and then quantize the weights. One input channel has weights [0.08, 0.05, −0.04, 1.40] and activations [6.0, 0.2, 0.3, 0.15]. Under symmetric INT4 with scale equal to the maximum absolute value divided by 7, what are the dequantized weights, the dot product, and the dot-product error without AWQ? After setting s = 10 on channel 0, what are the dequantized weights and the dot-product error? Why should salient channels be chosen by activation rather than by weight magnitude? How does this differ from the general observation that weight quantization hurts math and JSON?
+
+**Answer:** Symmetric INT4 maps each number onto the integer grid −8…7, with scale equal to the group’s maximum absolute value divided by 7. Without AWQ, the maximum absolute value is 1.40, the scale is 1.40/7 = 0.20, and after quantization and rescaling the four numbers become [0.00, 0.00, 0.00, 1.40]: the first three small values are swallowed by the grid. The true dot product is 0.08×6.0 + 0.05×0.2 + (−0.04)×0.3 + 1.40×0.15 = 0.688; the quantized dot product is 1.40×0.15 = 0.210, so the error is 0.478. Channel 0 has activation 6.0, far above the other channels, so it is the salient channel even though its weight 0.08 is not large. AWQ multiplies that channel’s weight by 10 and divides the activation by 10, so the weights become [0.80, 0.05, −0.04, 1.40]; the maximum absolute value is still 1.40 and the scale is still 0.20; dequantization gives [0.80, 0.00, 0.00, 1.40], and dividing channel 0 back by 10 restores [0.08, 0.00, 0.00, 1.40]. The dot product becomes 0.08×6.0 + 1.40×0.15 = 0.690, and the error is only −0.002. Salient channels are chosen by activation because the output error is about “weight quantization error × activation”: a channel with a large weight but near-zero activation barely affects the output even if it is quantized badly; a channel with a small weight but a large activation amplifies the same absolute error. This is a different layer from “after INT4, math and JSON break first”: the latter describes the drop, while AWQ is a quantization method that protects salient channels by activation in order to reduce that drop. It is still weight-side INT4; at inference the activations must still be divided by s per channel, and implementations usually fold 1/s into the previous layer’s output or an equivalent transform of this layer, rather than doing an explicit divide on every token.
+
+**Deep dive:** Run the grid and the dot products above:
+
+```python
+import numpy as np
+
+def q_sym_int4(w):
+    w = np.asarray(w, float)
+    scale = np.max(np.abs(w)) / 7.0
+    q = np.clip(np.round(w / scale), -8, 7)
+    return q, q * scale, scale
+
+W = np.array([0.08, 0.05, -0.04, 1.40])
+x = np.array([6.0, 0.2, 0.3, 0.15])
+q, Wq, scale = q_sym_int4(W)
+print(scale, q, Wq, float(W @ x), float(Wq @ x), float((W - Wq) @ x))
+s = np.array([10.0, 1.0, 1.0, 1.0])
+q2, Wsq, scale2 = q_sym_int4(W * s)
+What = Wsq / s
+print(scale2, q2, What, float(What @ x), float((W - What) @ x))
+assert abs(scale - 0.2) < 1e-12 and np.allclose(Wq, [0.0, 0.0, 0.0, 1.4])
+assert abs(float(W @ x) - 0.688) < 1e-12 and abs(float((W - Wq) @ x) - 0.478) < 1e-12
+assert np.allclose(What, [0.08, 0.0, 0.0, 1.4])
+assert abs(float((W - What) @ x) + 0.002) < 1e-12
+```
+
+The first line is the unscaled scale, the integer grid points, the dequantized weights, the true dot product, the quantized dot product, and the error 0.478; the second line is the same quantities after s = 10, where the error becomes −0.002.
+
+How the scale is searched. The paper does not fix s to one integer. It builds s_j = (mean |X_j|)^α from the per-channel mean absolute activation, then searches α in [0, 1] to minimize output error on a calibration set. α = 0 means no scaling; larger α amplifies high-activation channels more. The calibration set must cover the activation distribution seen in production. Random Gaussians, or only casual chat, will miss the activation statistics of clause numbers and code. With grouped quantization (a common group size is 128), the maximum absolute value is taken inside the group, and salient-channel protection also acts inside the group; do not treat the toy bill with one scale for the whole row as a production config.
+
+Difference from mixed precision. Mixed precision keeps salient weights in FP16 and the rest in INT4, so the kernel must handle two bit widths, which edge cards often do not implement efficiently. AWQ keeps every weight in INT4 and only applies an equivalent scaling before quantization, which is tidier for hardware. It is also not SmoothQuant (Xiao et al., 2023): SmoothQuant mainly handles outliers in activations and migrates quantization difficulty from activations onto weights, serving the path where both weights and activations are quantized; AWQ targets low-bit weight-side inference with activations still in higher precision.
+
+Acceptance cannot look only at perplexity. On the same INT4 weights, report exact match separately on clause-number copying, JSON fields, and short chat; if only chat holds and copying is still broken, the salient channels were not protected. Rollback means returning to unquantized or higher-bitwidth weights, not retuning temperature on the broken INT4 copy.
+
+**Follow-ups:** If channel 0 uses s = 2 rather than 10, how does 0.08×2 = 0.16 round against the grid step 0.20, and what error remains? If calibration activation statistics differ from production by 2×, how does the searched s fail? After AWQ, is GPTQ-style Hessian compensation (Frantar et al., 2022) still useful?
+
+**Extended questions:**
+- Change s on channel 0 to 8, and recompute the scaled weights, the dequantized result, and the dot-product error.
+- If the salient channel is chosen by mistake as channel 3, which has the largest weight, and s is applied there, how does the dot-product error change?
+- If the group size changes from all 4 numbers to 2 numbers per group, can channels 0 and 1 stay nonzero without AWQ?
+
+**Reasoning:** The goal is to keep the channels that actually affect the output after weight INT4. The constraint is that the symmetric-quantization grid is set by the group’s maximum absolute value, so small weights are easily rounded to 0, and the output error is then multiplied by the activation. First find the salient channel by activation, then compare dequantized weights and dot-product error before and after scaling. Choose salient channels by activation, not by weight magnitude. Accept the answer if the unscaled error 0.478 and the error −0.002 after s = 10 are both right, and if acceptance uses slices such as clause-number copying rather than average perplexity alone.

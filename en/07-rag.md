@@ -691,3 +691,51 @@ assert top5_extra == 300
 - If 3 of the 80 prefixes write the region wrong, how do you separate that from “no prefix at all” in the eval, rather than looking only at corpus-wide average recall?
 
 **Reasoning:** The goal is to get the cover-page version and region into every endpoint’s vector and lexical entry under a short embedding window, while still expanding a locatable 120-token endpoint body. The window cannot cover a 15k-token manual, so long-window pooling is off the table, and a heading path does not write those constraints, so the situating prefix has to be written into the text. Accept on Recall@k for queries that depend on the cover constraint, and by spot-checking that prefixes have not written the wrong version.
+
+## RAG-045. Dense retrieval has already returned 4 passages for “how many days is the current return window,” and only one of them is the current clause; the other three are an expired policy and chat. CRAG (Yan et al., 2024) first scores each passage with a lightweight retrieval evaluator, then chooses an action from the highest of those 4 scores: above the upper threshold takes Correct, all scores below the lower threshold takes Incorrect, and anything else takes Ambiguous. This question sets the upper threshold to 0.70 and the lower threshold to 0.30. The three score rows are [0.86, 0.52, 0.41, 0.22], [0.28, 0.19, 0.11, 0.05], and [0.55, 0.48, 0.31, 0.20]. Which action does each row trigger? After Correct, the documents are still split into knowledge strips and filtered: the four strip scores are [0.91, 0.33, 0.12, 0.77] and the strip threshold is 0.50. Which strips remain, and what are their scores? How does this differ from Self-RAG writing retrieval markers into the generation trace? If the evaluator scores an expired policy at 0.86, which layer does the damage land on?
+
+**Answer:** CRAG sits after retrieval and before generation. The evaluator gives each passage a relevance score, and the highest score is the confidence of this retrieval. The first row has highest score 0.86, above 0.70, so the action is Correct: local retrieval is usable, but knowledge refinement still has to run, and the 4 raw passages cannot be stuffed into the prompt as they are. The second row has highest score 0.28, below 0.30, so the action is Incorrect: discard those 4 passages and switch to supplementary retrieval (web search in the paper setup), rather than generating from clearly irrelevant text. The third row has highest score 0.55, between 0.30 and 0.70, so the action is Ambiguous: use the refined local result together with supplementary retrieval. On the Correct path, strip scores [0.91, 0.33, 0.12, 0.77] with strip threshold 0.50 keep the first and fourth strips, with scores 0.91 and 0.77; 0.33 and 0.12 are filtered out. This differs from Self-RAG: Self-RAG writes “whether to retrieve, whether a passage is relevant, and whether the continuation is supported” as special markers in the generation trace, and usually needs training data with those markers. CRAG’s evaluator is an external scorer after retrieval; the action is one of Correct, Incorrect, and Ambiguous, and the decoder vocabulary does not change. If the evaluator scores an expired policy at 0.86, the system takes Correct and refines that expired text, so generation treats the expired window as the current clause. The damage is that the evaluator did not check freshness; retrieving that passage is not yet the final error.
+
+**Deep dive:** The three actions and the strip filter can be run directly:
+
+```python
+def action(scores, upper=0.70, lower=0.30):
+    top = max(scores)
+    if top > upper:
+        return "Correct", top
+    if top < lower:
+        return "Incorrect", top
+    return "Ambiguous", top
+
+groups = {
+    "g1": [0.86, 0.52, 0.41, 0.22],
+    "g2": [0.28, 0.19, 0.11, 0.05],
+    "g3": [0.55, 0.48, 0.31, 0.20],
+}
+for name, scores in groups.items():
+    print(name, action(scores))
+strips = [0.91, 0.33, 0.12, 0.77]
+kept = [(i + 1, s) for i, s in enumerate(strips) if s >= 0.50]
+print(kept)
+assert action(groups["g1"])[0] == "Correct"
+assert action(groups["g2"])[0] == "Incorrect"
+assert action(groups["g3"])[0] == "Ambiguous"
+assert kept == [(1, 0.91), (4, 0.77)]
+```
+
+The first three lines are the action and highest score of each row; the last line is the kept strip indices and scores.
+
+The thresholds are not a global default from the paper; they have to be calibrated on held-out queries. If the upper threshold is too high, usable local passages are pushed into Ambiguous and an extra supplementary retrieval is paid for nothing. If the lower threshold is too low, clearly irrelevant results are still treated as Ambiguous, and expired or off-topic passages stay in the prompt. The evaluator needs its own acceptance check: report its relevance scores on current, expired, and off-topic passages, rather than looking only at whether the final answer is right. Strips can be split by sentence or by a fixed window; the strip threshold also needs calibration. Supplementary retrieval results must go through the same evaluation and refinement; coming from the web does not make them relevant by default.
+
+Boundaries against neighboring methods. Self-RAG writes control markers into the same generation trace; CRAG does not change the generator and only branches three ways on the retrieved list. Rewriting the query and retrieving again addresses multi-hop questions or a badly written query, not whether this batch of hits is trustworthy as a whole. Cross-encoder reranking only reorders the list; it does not discard local results and switch to supplementary retrieval when the highest score is too low. The latency bill should be split: Correct pays for one evaluation and refinement; Incorrect also pays for supplementary retrieval; Ambiguous pays for both. If the P95 budget cannot cover supplementary retrieval, Incorrect can only refuse or escalate to a person, and must not fall back to those 4 bad passages.
+
+Failures need their own slices: the evaluator scores an expired clause high, scores a current clause low, strip filtering drops the exception sentence, or supplementary retrieval brings in unauthorized text from outside the store. Evaluation should report the action mix, context precision after refinement, and the fraction of cases that should have taken Incorrect but still used the local passages.
+
+**Follow-ups:** If the upper threshold drops from 0.70 to 0.50, how does the third row’s action change, and how does the supplementary-retrieval trigger rate change? If supplementary retrieval also fails on Incorrect, do you refuse or fall back to the local 4 passages? If strip filtering drops “after that an inspection report is required” and keeps only “returns within 7 days,” which constraint does generation miss?
+
+**Extended questions:**
+- Change the second row’s highest score to 0.30. Under the rule that Incorrect requires a score below the lower threshold, what is the action?
+- Change the four strip scores to [0.50, 0.49, 0.50, 0.10], keep the strip threshold at 0.50, and say which strips remain.
+- Design a held-out evaluator set with at least 20 passages each of current clauses, expired clauses, and lexically similar but off-topic chat, and explain why end-to-end accuracy alone is not enough.
+
+**Reasoning:** The goal is to decide, when retrieved-list quality is unstable, whether this batch of passages can be used, and then whether to refine, discard, or use both sides. The constraint is that the highest score is only a confidence, thresholds must be calibrated, and expired text cannot go straight to generation even if it was retrieved. First map the three highest scores onto Correct, Incorrect, and Ambiguous, then keep the strips scored 0.91 and 0.77 under the strip threshold. Then separate this from Self-RAG’s generation markers and from a path that only reranks and never discards. Accept the answer if the three actions, the two kept strips, and the evaluator layer that is at fault when an expired policy is scored high are all correct.

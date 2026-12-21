@@ -625,3 +625,57 @@ A few easy mix-ups: the optimizer's first and second moments are usually stored 
 - A bf16 weight is 1.0 and is instead increased by 0.001 per step for 1000 steps. What is the result, and why?
 
 **Reasoning:** The goal is to explain why the same script behaves differently in the two 16-bit formats. The constraint is that 16 bits must be split between exponent and mantissa: fp16 favors precision with a narrow range, bf16 favors range with coarse precision. First use the bit widths to decide whether small gradients underflow, which shows fp16 needs loss scaling and bf16 usually does not; then use the gap near 1.0 to show that bf16 swallows small updates, which is why fp32 master weights are kept. Verify with concrete numbers: 1×10⁻⁸ is 0 in fp16, and 1000 bf16 updates of 0.001 leave the weight at 1.0.
+
+## TRAIN-036. With the same LoRA recipe, rank is raised from 8 to 64 while α stays 16, and the domain validation set almost stops moving; someone concludes that raising rank further is useless. Common implementations use the side path (α/r)·BA. rsLoRA (Kalajdzievski, 2023) changes this to (α/√r)·BA. With α = 16, what are the two scales at r = 8 and r = 64? After the rank grows 8×, what fraction of the original scale remains under each rule? If the entries of A and B do not change magnitude with rank, how does ordinary scaling shrink the effective update as rank grows? Given r = 2, α = 16, a 2×6 matrix A, a 4×2 matrix B, and one vector x, what are the two scaled side-path outputs? When comparing ranks, how do you avoid reading “scaling pinched the update” as “capacity is not enough”?
+
+**Answer:** Ordinary LoRA uses the side path (α/r)·BA; rsLoRA uses (α/√r)·BA. With α = 16, the ordinary scale at r = 8 is 16/8 = 2 and the rsLoRA scale is 16/√8 ≈ 5.6569; at r = 64 the ordinary scale is 16/64 = 0.25 and the rsLoRA scale is 16/√64 = 2. Rank grows from 8 to 64, an 8× increase: the ordinary scale falls from 2 to 0.25, one eighth of the original; rsLoRA falls from about 5.6569 to 2, about 1/√8 ≈ 0.3536 of the original. If the entries of A and B do not change magnitude with rank, the magnitude of BA usually grows with rank, but ordinary scaling pushes back with 1/r, so the effective update can still shrink, and a flat validation curve cannot be read directly as “capacity is not enough.” rsLoRA scales by 1/√r so that the effective update stays more stable as rank grows, and a rank comparison then mainly reflects capacity rather than a silently changed step size. Small example: at r = 2 and α = 16 the ordinary scale is 8 and the rsLoRA scale is 16/√2 ≈ 11.3137. Given
+A = [[0.2, −0.1, 0.0, 0.3, −0.2, 0.1], [0.0, 0.4, −0.3, 0.1, 0.2, −0.1]],
+B = [[0.5, −0.2], [0.1, 0.3], [−0.4, 0.2], [0.0, 0.6]],
+x = [1.0, 0.5, −0.5, 0.0, 0.25, −0.25],
+first BA x = [−0.0475, 0.1350, 0.0550, 0.2550]; the ordinary side path is about [−0.3800, 1.0800, 0.4400, 2.0400], and the rsLoRA side path is about [−0.5374, 1.5274, 0.6223, 2.8850]. A rank comparison must change one thing at a time: either keep α and switch to √r scaling, or keep ordinary 1/r scaling and resweep the learning rate by rank, and report trainable parameter count together with the validation curve. Do not look only at “rank went up and the score did not move.”
+
+**Deep dive:** The relation between scale and rank can be printed directly:
+
+```python
+import math
+import numpy as np
+
+alpha = 16.0
+for r in (8, 16, 32, 64):
+    std = alpha / r
+    rs = alpha / math.sqrt(r)
+    print(r, std, round(rs, 4), round(rs / std, 4))
+assert alpha / 8 == 2.0 and alpha / 64 == 0.25
+assert abs(alpha / math.sqrt(8) - 5.6568542494923806) < 1e-12
+assert abs((alpha / 8) / (alpha / 64) - 8.0) < 1e-12
+assert abs((alpha / math.sqrt(8)) / (alpha / math.sqrt(64)) - math.sqrt(8)) < 1e-12
+
+A = np.array([[0.2, -0.1, 0.0, 0.3, -0.2, 0.1],
+              [0.0, 0.4, -0.3, 0.1, 0.2, -0.1]])
+B = np.array([[0.5, -0.2],
+              [0.1, 0.3],
+              [-0.4, 0.2],
+              [0.0, 0.6]])
+x = np.array([1.0, 0.5, -0.5, 0.0, 0.25, -0.25])
+delta = B @ (A @ x)
+r = 2
+print(np.round(delta, 4), np.round((alpha / r) * delta, 4), np.round((alpha / math.sqrt(r)) * delta, 4))
+assert np.allclose(delta, [-0.0475, 0.135, 0.055, 0.255])
+```
+
+The first four lines are rank, ordinary scale, rsLoRA scale, and their ratio; the last line is BA x, the ordinary side path, and the rsLoRA side path.
+
+Why √r rather than r. LoRA writes the update as BA, with A shaped (r, d_in) and B shaped (d_out, r). If the entries of A and B stay O(1) under a common initialization, or follow a 1/√r-style rule, the typical magnitude of the product BA changes with r. Ordinary implementations treat α/r as a coefficient that decouples scale from rank, intending that raising rank should not also enlarge the effective step. The rsLoRA analysis argues that 1/r shrinks too hard, so the adapter becomes quieter after the rank increase, and replaces it with 1/√r. In an interview, make clear that this is a scaling convention, not a new pair of matrices. For the same A and B, changing only the coefficient scales the output by the coefficient ratio; at r = 2 that ratio is (α/√2) / (α/2) = √2 ≈ 1.4142.
+
+How to make a rank experiment fair. Keep data, step count, inserted layers, and learning rate fixed, and only change r from 8 to 64: under α/r the side-path coefficient falls from 2 to 0.25, so capacity grows while the update shrinks to one eighth, and a flat validation set may only mean the step is too small. Run at least two of three controls: (1) ordinary scaling, but resweep the learning rate by rank; (2) switch to rsLoRA’s α/√r and keep the learning rate; (3) raise α with r so that α/r stays 2 (α = 128 at r = 64). If the score moves only after the learning rate or the scaling changes, the original plateau cannot be written up as a capacity conclusion. Also report trainable parameters: on the same inserted layers the count is proportional to r, so r from 8 to 64 is 8×, not “almost no extra capacity.”
+
+Limits: rsLoRA does not change the structure of the merge formula; at inference the scaled BA can still be added into W. It also does not automatically teach reasoning steps that the data never showed. If rank still does nothing after the three fair controls, then look at data, inserted layers, or full fine-tuning. Do not mix rsLoRA with DoRA’s magnitude–direction split: the former only changes the scalar scale of the low-rank side path, the latter splits the weight into magnitude and direction.
+
+**Follow-ups:** If a framework exposes rsLoRA as a switch, but the saved adapter does not record whether α/r or α/√r was used, what happens at load time? If an ordinary adapter with r = 8 and α = 16 is merged by mistake with α/√r, by what factor is the side path enlarged? If the gradient norm drops clearly after the rank increase, do you first check scaling, learning rate, or data?
+
+**Extended questions:**
+- Write both scales for α = 32 and r = 16, and show that their ratio equals √r.
+- When r rises from 8 to 32, what fraction of the original scale remains under ordinary scaling and under rsLoRA?
+- Design a rank-comparison table with at least five columns: scaling convention, learning rate, trainable parameter count, domain validation, and a general probe.
+
+**Reasoning:** The goal is to decide whether “raising rank no longer lifts the score” is a capacity problem or a scaling rule that pinched the update. The constraint is that common implementations multiply the side path by α/r, and that coefficient falls as 1/r when rank grows. First compute both scales at α = 16 for r = 8 and r = 64, and see that ordinary scaling shrinks 8× while rsLoRA shrinks only √8×; then compute both side-path outputs on the small matrices. A rank comparison must freeze or resweep the learning rate, and either switch to √r scaling or raise α with r, so that capacity and step size can be separated. Accept the answer if the four scale values, the two outputs in the small example, and a comparison table that records the scaling convention are all present.
