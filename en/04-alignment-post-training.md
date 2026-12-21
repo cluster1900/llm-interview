@@ -486,6 +486,6 @@ Boundaries against neighboring methods: the DPO implicit reward is β log(π_θ/
 **Extended questions:**
 - Change β to 1 and recompute the two rewards, the margin, and the loss for the first pair.
 - Change the chosen length to 10 while keeping its sequence log probability at −20, leave the rejected answer unchanged, and say which reward is higher after length normalization.
-- Write the sign of the SimPO loss gradient with respect to r_w, and explain how the gradient shrinks after the margin is already larger than γ.
+- Write the sign of the SimPO loss gradient with respect to r_w, and explain how the gradient shrinks after r_w − r_l already exceeds γ.
 
 **Reasoning:** The goal is to update the policy from paired preferences when a reference model does not fit. The constraint is that sequence log probability grows more negative with length, so using it directly as a reward prefers short answers. First compute both average log probabilities and SimPO rewards, and check that the margin subtracts γ; then use un-normalized sequence log probabilities as a counterexample and see whether the preference direction reverses. Then separate this from DPO’s reference model and from a reference-free loss that still has a chosen supervised term. Accept the answer if the first loss is about 0.3133, the un-normalized counterexample has margin −11, and the equal-length control has loss about 0.5981.
