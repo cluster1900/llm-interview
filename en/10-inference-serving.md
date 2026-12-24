@@ -942,3 +942,78 @@ Acceptance cannot look only at perplexity. On the same INT4 weights, report exac
 - If the group size changes from all 4 numbers to 2 numbers per group, can channels 0 and 1 stay nonzero without AWQ?
 
 **Reasoning:** The goal is to keep the channels that actually affect the output after weight INT4. The constraint is that the symmetric-quantization grid is set by the group’s maximum absolute value, so small weights are easily rounded to 0, and the output error is then multiplied by the activation. First find the salient channel by activation, then compare dequantized weights and dot-product error before and after scaling. Choose salient channels by activation, not by weight magnitude. Accept the answer if the unscaled error 0.478 and the error −0.002 after s = 10 are both right, and if acceptance uses slices such as clause-number copying rather than average perplexity alone.
+
+## SERVE-064. The inference service will place the same model on two lines: “large-batch offline scoring” and “low-latency online chat.” How do you use a roofline to decide whether the current bottleneck is compute or bandwidth? Why do the same kernels often want different optimal batch sizes and quantization tiers on the two lines?
+
+**Answer:** A roofline treats attainable performance as the smaller of the compute ceiling and the bandwidth ceiling. Arithmetic intensity is compute divided by bytes moved: high intensity is more likely to fill Tensor Cores; low intensity is more likely to be stuck on HBM bandwidth. Offline scoring can use a large batch and amortize weight reads across more tokens, so intensity rises and the bottleneck more often sits near compute. Online chat decode is often small-batch, and every step rereads weights and KV, so intensity is low and the bottleneck more often sits near bandwidth. Therefore the two lines usually want different optimal batches, different FP8/FP4 choices, and different willingness to trade precision for compute.
+
+**Deep dive:** First measure two numbers: peak compute and peak bandwidth of that GPU, then estimate the arithmetic intensity of the current kernel. Decode rereads the weights roughly once per generated token; at batch 1 the intensity is low; raising the batch to 32 or 64 amortizes the weight read and intensity rises. Illustrative scale: if the ridge intensity implied by peak compute is 200 FLOP/byte and online decode is only 20, stacking more compute is almost useless, and you should first cut bytes or raise effective batch. Boundary: a roofline is a ceiling, not measured throughput; a weak kernel, heavy synchronization, or non-contiguous KV can leave measured speed far below the roof. Accept on each line’s intensity, measured throughput as a fraction of the roof, and whether the bottleneck actually moves after a batch or quantization change.
+
+**Follow-ups:** Why do prefill and decode often land on opposite sides of the roof; if FP8 cuts bytes, why does throughput sometimes still not rise; if online serving pins the batch at 4 for latency, can the offline line reuse that config.
+
+**Extended questions:**
+- Write the definition of arithmetic intensity, and explain how a batch increase from 1 to 32 amortizes the weight read.
+- If online decode intensity is only one tenth of the ridge, do you change batch, quantization, or move to a higher-compute card first?
+- Why can “same model, same kernel” not imply “the two lines share the same optimal config”?
+
+**Reasoning:** The goal is to choose configs for the offline and online lines by their bottlenecks. The constraint is that small-batch decode has low arithmetic intensity and more often hits the bandwidth roof. Estimate intensity against the roof first, then set batch and quantization per line rather than sharing one config.
+
+## SERVE-065. The inference cluster is moving from BF16 to FP8 and evaluating next-generation FP4. Must weights, activations, and the KV cache use the same tier? How should the calibration set, outlier channels, and “average accuracy dropped 0.3 but the refusal set collapsed” enter the ship gate?
+
+**Answer:** Weights, activations, and KV do not have to share a tier. A common choice is FP8 or FP4 on weights and activations to save compute and bandwidth, while KV stays FP8 or a higher precision, because KV error accumulates across a long decode. The calibration set must cover the real prompt distribution, including long context, code, and safety refusals, not only short encyclopedia sentences. The ship gate cannot look only at the average score: if average accuracy drops only 0.3 but the refusal set or the tool-use set clearly worsens, you do not switch. Outlier channels need a separate check; a few channels with huge activation magnitude can pull the whole layer’s quantization scale off.
+
+**Deep dive:** FP8 has more than one format, and training versus inference often trade range and precision differently; FP4 saves more and is more sensitive to calibration and outliers. Quantization error is not uniform: long generation, rare tokens, and safety boundaries often break first. Illustrative scale: moving KV from BF16 to FP8 roughly halves memory on long chats, but repetition and drift after 8K need a separate measurement. Boundary: FP8 in training does not automatically mean inference can switch the same way; inference also has to handle KV, sampling, and batching. Accept on slices: general, long context, code, tools, and refusals, plus the maximum error on outlier channels. If any safety slice falls through the threshold, a pretty average score still does not ship.
+
+**Follow-ups:** If weights are FP4, activations FP8, and KV BF16, do the kernels all support that mix; if the calibration set lacks refusal samples, how does the scale drift; if one tenant’s long chats drift online, do you roll back KV precision or the whole model.
+
+**Extended questions:**
+- Write why the weight/activation/KV tiers can differ, and give one scene for each where higher precision must stay.
+- Design a ship gate: average score, refusal set, tool set, and long-context set; what happens if any one fails?
+- Why can “average accuracy dropped only 0.3” not be the sole reason to switch to FP4?
+
+**Reasoning:** The goal is to save memory and bandwidth without letting long generation and safety slices break first. The constraint is that quantization error appears unevenly across slices and channels. Set weight, activation, and KV tiers separately, and accept with a calibration set that covers the real distribution plus a per-slice gate.
+
+## SERVE-066. The inference engine already runs, but 32K prefill is still slow, and decode wastes memory because KV lengths differ. Which stage do FlashAttention-style tiled attention, paged KV, and low-precision Tensor Core matmuls each optimize? Why does turning one of them on not automatically produce the gains of the other two?
+
+**Answer:** Tiled attention optimizes the attention compute itself: it does not write the full attention matrix back to memory, which lowers prefill’s memory peak and some of the bandwidth cost. Paged KV optimizes cache storage: it allocates by block, reduces the contiguous large-allocation waste from mixed request lengths, and raises concurrency. Low-precision Tensor Core matmuls optimize the large GEMMs in QKV projection, output projection, and FFN, and raise compute utilization. The three act on different layers: the attention kernel, KV memory management, and linear-layer compute. Tiled attention alone can still leave KV unable to hold more concurrent requests because of contiguous allocation; paging alone can still leave prefill attention slow and peak-memory heavy; low-precision GEMM alone can still leave attention and KV reads stuck on bandwidth.
+
+**Deep dive:** Long-sequence attention in prefill is heavy in both compute and intermediate results; a tiled implementation uses online softmax and avoids materializing the full score matrix. Decode computes only one new token per step and more often stalls on reading weights and reading KV, so paging and KV quantization matter more there. Illustrative scale: if 32K prefill materializes attention scores, the intermediate result grows with the square of length; after tiling, peak memory returns to a servable range, but KV still occupies memory linearly with length, and paging solves fragmentation and concurrency rather than making KV disappear. Boundary: tiled attention does not change the mathematical full-attention result, but the implementation must handle the causal mask and online statistics correctly; paging does not reduce compute. Accept separately on prefill peak memory and time, concurrent request count, and whether the GEMMs actually take the low-precision Tensor Core path. Do not mix the three gains into one end-to-end tokens/s number.
+
+**Follow-ups:** Why does decode often fail to fill the large Tensor Core path prepared for prefill; what extra index cost appears if the page block is too small; if low-precision GEMM is already on and attention still runs in higher precision, why can overall throughput barely move.
+
+**Extended questions:**
+- In three columns, write what tiled attention, paged KV, and low-precision GEMM each optimize, the stage where each mainly pays off, and what does not automatically improve if only that one is turned on.
+- If 32K prefill peak memory falls but 8-way concurrency still OOMs, do you inspect the attention kernel first or KV allocation first?
+- Why can “the engine already supports FlashAttention” not imply “the decode KV-bandwidth problem is already solved”?
+
+**Reasoning:** The goal is to optimize prefill compute, KV storage, and linear-layer compute separately. The constraint is that the three act on different layers, and turning one on does not automatically bring the other two gains. Measure prefill peak, concurrent request count, and the GEMM path separately, then decide which stage to fix first.
+
+## SERVE-067. Prefill and decode have already been split onto different GPU pools. KV must move from the prefill node to the decode node, and the transfer itself becomes the new bottleneck. What is transferred, when is it transferred, and how do failures retry? How do you stop “prefill already finished, decode still waiting for KV” from pushing time-to-first-token back up?
+
+**Answer:** What moves is that request’s KV cache, not the prompt text again. After prefill computes each layer’s KV, push it to the target decode node as soon as possible and overlap the transfer with later-layer compute, rather than waiting for the whole prefill to finish before the copy starts. A failure must be able to retry to the same decode node or reassign, and decode must not start generating before the KV has fully arrived. Time-to-first-token now includes queueing, prefill, KV transfer, and decode start. Optimizing only prefill compute still leaves transfer queueing able to raise first-token latency.
+
+**Deep dive:** KV size grows with layer count, head count, sequence length, and precision. A long prompt’s KV can be much larger than the prompt text; cross-machine transfer needs a high-bandwidth link and a per-layer pipeline: layer i can move as soon as it is done, without waiting for layer N. Illustrative scale: if a 32K prompt’s KV is several GB, cross-machine transfer of tens to hundreds of milliseconds is possible and can erase the gain of a short decode. Boundary: if decode already consumed a partial KV after a transfer failure, it will generate garbage; the whole span must be discarded and redone. Accept on KV transfer time, the overlap fraction with prefill, transfer failure rate, and a breakdown of time-to-first-token.
+
+**Follow-ups:** If the decode node does not have enough memory to receive this KV, do you switch nodes or lower precision; if the same prefix’s KV is already in the decode pool, do you still transfer; when transfer and compute overlap, how do you confirm decode will not read a layer that is not fully written.
+
+**Extended questions:**
+- Write the four-part breakdown of time-to-first-token, and name the part that is new after the pool split.
+- If KV transfer is 40% of first-token latency, do you add bandwidth, pipeline by layer, or keep short prompts on the same machine first?
+- Design a failure drill: after a transfer interrupt, decode must not start generating from a partial KV.
+
+**Reasoning:** The goal is for KV after the pool split to arrive at the decode node quickly and completely. The constraint is that the transfer itself enters time-to-first-token. Pipeline by layer and overlap with compute, redo the whole span on failure, and accept with a latency breakdown.
+
+## SERVE-068. Long-context serving has chunked prefill, prefix caching, and paged KV all turned on. What does each one save, and how do they interfere? When a 128K request and a 2K request share a batch, how do you stop the long request from stalling the short request’s first token?
+
+**Answer:** Chunked prefill cuts a very long prompt into chunks so one request does not fill compute and memory at once; it saves peak usage. Prefix caching reuses an already computed identical prefix; it saves repeated prefill. Paged KV stores the cache in blocks; it saves contiguous large allocations and fragmentation. The three can be on together, but they interfere: chunking changes when a prefix becomes cacheable; page-block size affects how a cache hit is stitched; and if long-request chunks keep jumping the queue, short requests wait a long time. In mixed serving, reserve a scheduling share for short requests, or put very long prefill on a separate queue, so a 128K request does not stall a 2K request’s first token.
+
+**Deep dive:** The scheduler has to see both “how much of this prefill remains” and “how long the short request has already waited.” A common choice is to cap the prefill chunk size and let short requests insert between chunks. Illustrative scale: if a 128K prefill runs in one shot, it can hold the GPU for hundreds of milliseconds to seconds; after cutting it into 2K or 4K chunks, short requests can insert between chunks, P99 first-token latency falls, and the long request’s own finish time rises a little. Boundary: after a prefix-cache hit, the unmatched suffix still needs prefill; paged KV does not reduce compute, it only improves storage. Accept on P50/P99 first-token latency for short and long requests separately, plus prefix hit rate, rather than only on total throughput.
+
+**Follow-ups:** If chunk size moves from 2K to 8K, how do short-request latency and long-request throughput trade; when prefix caching and chunking are both on, is the cache key the whole prefix or each chunk; what extra cost appears if the page block is too small.
+
+**Extended questions:**
+- In one sentence each, say what chunked prefill, prefix caching, and paged KV optimize.
+- Design a mixed-serving rule: when 128K and 2K share a batch, how many milliseconds may the short request be delayed at most?
+- Why can a rise in total throughput still mean the short-request experience got worse?
+
+**Reasoning:** The goal is for long-context optimizations not to sacrifice short-request first-token latency. The constraint is that the three save different resources, and mixed serving lets long requests hold the scheduler. Cap the prefill chunk and leave insertion room for short requests, then accept latency separately for short and long requests.

@@ -374,9 +374,13 @@ def check_ids() -> None:
             prefix = uniq[0]
             file_prefix[rel] = prefix
             prefix_slugs[prefix].add(path.name)
-            expected = [f"{prefix}-{n:03d}" for n in range(1, len(qids) + 1)]
-            if qids != expected:
-                problems.append(f"{rel} sequence {qids} != {expected}")
+            seqs = [int(qid.split("-", 1)[1]) for qid in qids]
+            if seqs != sorted(seqs) or len(seqs) != len(set(seqs)):
+                problems.append(
+                    f"{rel} ids must be unique and strictly increasing, got {qids}"
+                )
+            elif seqs and seqs[0] < 1:
+                problems.append(f"{rel} ids must start at 001 or later, got {qids}")
 
     for prefix, slugs in sorted(prefix_slugs.items()):
         if len(slugs) > 1:
@@ -414,7 +418,7 @@ def check_ids() -> None:
         (
             f"{len(problems)} problem(s); offending ids listed above"
             if problems
-            else f"count={total} prefixes unique and match README; sequences 001..n"
+            else f"count={total} prefixes unique and match README; ids unique and increasing"
         ),
     )
 

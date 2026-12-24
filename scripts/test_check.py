@@ -1,9 +1,12 @@
-"""Unit tests for restricted-term scanning."""
+"""Unit tests for restricted-term scanning and question-id checks."""
 from __future__ import annotations
 
 import codecs
+import io
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -85,6 +88,78 @@ class ScanRestrictedTextTests(unittest.TestCase):
                     f"{rel}: " + ",".join(str(n) for n in sorted(hits))
                 )
         self.assertEqual(problems, [])
+
+
+class CheckIdsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmpdir.name)
+        (self.root / "zh").mkdir()
+        (self.root / "en").mkdir()
+        self._saved = {
+            "ROOT": check.ROOT,
+            "ZH": check.ZH,
+            "EN": check.EN,
+            "README": check.README,
+            "failed": list(check.failed),
+        }
+        check.ROOT = self.root
+        check.ZH = self.root / "zh"
+        check.EN = self.root / "en"
+        check.README = self.root / "README.md"
+        check.failed = []
+
+    def tearDown(self) -> None:
+        check.ROOT = self._saved["ROOT"]
+        check.ZH = self._saved["ZH"]
+        check.EN = self._saved["EN"]
+        check.README = self._saved["README"]
+        check.failed = self._saved["failed"]
+        self._tmpdir.cleanup()
+
+    def _write_chapter(self, ids: list[str]) -> None:
+        body = "\n\n".join(f"## {qid}. sample question" for qid in ids) + "\n"
+        (self.root / "zh" / "01-model-internals.md").write_text(body, encoding="utf-8")
+        (self.root / "en" / "01-model-internals.md").write_text(body, encoding="utf-8")
+        count = len(ids)
+        (self.root / "README.md").write_text(
+            "| # | 代码 Code | 中文 | English | 题数 Count |\n"
+            "|---:|---|---|---|---:|\n"
+            f"| 01 | `ARCH` | [模型](zh/01-model-internals.md) | "
+            f"[Model](en/01-model-internals.md) | {count} |\n",
+            encoding="utf-8",
+        )
+
+    def _run_check_ids(self) -> tuple[bool, str]:
+        check.failed = []
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            check.check_ids()
+        output = buf.getvalue()
+        return "ids" not in check.failed, output
+
+    def test_allows_gaps(self) -> None:
+        self._write_chapter(["ARCH-001", "ARCH-003", "ARCH-004"])
+        passed, output = self._run_check_ids()
+        self.assertTrue(passed, output)
+
+    def test_rejects_duplicates(self) -> None:
+        self._write_chapter(["ARCH-001", "ARCH-002", "ARCH-002"])
+        passed, output = self._run_check_ids()
+        self.assertFalse(passed, output)
+        self.assertIn("unique and strictly increasing", output)
+
+    def test_rejects_non_increasing_ids(self) -> None:
+        self._write_chapter(["ARCH-001", "ARCH-003", "ARCH-002"])
+        passed, output = self._run_check_ids()
+        self.assertFalse(passed, output)
+        self.assertIn("unique and strictly increasing", output)
+
+    def test_rejects_000(self) -> None:
+        self._write_chapter(["ARCH-000", "ARCH-001"])
+        passed, output = self._run_check_ids()
+        self.assertFalse(passed, output)
+        self.assertIn("001 or later", output)
 
 
 if __name__ == "__main__":

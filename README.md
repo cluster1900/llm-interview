@@ -1,8 +1,8 @@
 # llm-interview
 
-本仓库收录 AI / LLM 工程面试题与参考答案。这是 cluster1900 的独立项目，每天新增 AI/LLM 相关题目。题号形如 `RAG-012`：前缀为章节代码，后三位为章内序号；中英文版本共用同一套题号，新题追加在章末，已发布题号不再改动。
+本仓库收录 AI / LLM 工程面试题与参考答案。这是 cluster1900 的独立项目，每天新增 AI/LLM 相关题目。题号形如 `RAG-012`：前缀为章节代码，后三位为章内序号；中英文版本共用同一套题号，新题追加在章末，已发布题号不再改动。过时题目删除后，其余题号保持原样，因此章内序号允许留空号。
 
-AI / LLM engineering interview questions with reference answers. This is cluster1900's own project, maintained independently. New AI/LLM-related questions are added daily. Question IDs look like `RAG-012`: a chapter code plus a three-digit sequence within the chapter. Chinese and English share the same IDs; new questions are appended to the end of a chapter and published IDs never change.
+AI / LLM engineering interview questions with reference answers. This is cluster1900's own project, maintained independently. New AI/LLM-related questions are added daily. Question IDs look like `RAG-012`: a chapter code plus a three-digit sequence within the chapter. Chinese and English share the same IDs; new questions are appended to the end of a chapter and published IDs never change. After an obsolete item is removed, remaining IDs stay as published, so gaps in a chapter sequence are allowed.
 
 每个问题都按五层组织：
 
@@ -24,21 +24,21 @@ Each question is organized in five layers:
 
 | # | 代码 Code | 中文 | English | 题数 Count |
 |---:|---|---|---|---:|
-| 01 | `ARCH` | [模型原理：Transformer 与语言模型](zh/01-model-internals.md) | [Model Internals: Transformers and Language Models](en/01-model-internals.md) | 49 |
-| 02 | `GEN` | [生成、解码与长上下文](zh/02-decoding-context.md) | [Decoding, Context and Long Context](en/02-decoding-context.md) | 29 |
-| 03 | `TRAIN` | [预训练、微调与分布式训练](zh/03-training-adaptation.md) | [Pre-training, Fine-tuning and Distributed Training](en/03-training-adaptation.md) | 36 |
-| 04 | `ALIGN` | [对齐、后训练与推理模型](zh/04-alignment-post-training.md) | [Alignment, Post-training and Reasoning Models](en/04-alignment-post-training.md) | 28 |
+| 01 | `ARCH` | [模型原理：Transformer 与语言模型](zh/01-model-internals.md) | [Model Internals: Transformers and Language Models](en/01-model-internals.md) | 55 |
+| 02 | `GEN` | [生成、解码与长上下文](zh/02-decoding-context.md) | [Decoding, Context and Long Context](en/02-decoding-context.md) | 31 |
+| 03 | `TRAIN` | [预训练、微调与分布式训练](zh/03-training-adaptation.md) | [Pre-training, Fine-tuning and Distributed Training](en/03-training-adaptation.md) | 44 |
+| 04 | `ALIGN` | [对齐、后训练与推理模型](zh/04-alignment-post-training.md) | [Alignment, Post-training and Reasoning Models](en/04-alignment-post-training.md) | 34 |
 | 05 | `PROMPT` | [提示与上下文工程](zh/05-prompt-context-engineering.md) | [Prompting and Context Engineering](en/05-prompt-context-engineering.md) | 31 |
 | 06 | `EMB` | [Embedding 与向量检索](zh/06-embeddings-vector-search.md) | [Embeddings and Vector Search](en/06-embeddings-vector-search.md) | 29 |
 | 07 | `RAG` | [检索增强生成](zh/07-rag.md) | [Retrieval-Augmented Generation](en/07-rag.md) | 45 |
-| 08 | `AGENT` | [Agent、工具调用与 MCP](zh/08-agents-tools-mcp.md) | [Agents, Tool Use and MCP](en/08-agents-tools-mcp.md) | 58 |
-| 09 | `MM` | [多模态与语音](zh/09-multimodal-voice.md) | [Multimodal AI and Voice](en/09-multimodal-voice.md) | 36 |
-| 10 | `SERVE` | [推理优化与模型服务](zh/10-inference-serving.md) | [Inference Optimization and Serving](en/10-inference-serving.md) | 63 |
-| 11 | `OPS` | [LLMOps 与生产可靠性](zh/11-llmops-reliability.md) | [LLMOps and Production Reliability](en/11-llmops-reliability.md) | 41 |
-| 12 | `EVAL` | [评估与测试](zh/12-evaluation.md) | [Evaluation and Testing](en/12-evaluation.md) | 44 |
-| 13 | `SAFE` | [安全、隐私与治理](zh/13-safety-privacy-governance.md) | [Safety, Privacy and Governance](en/13-safety-privacy-governance.md) | 54 |
-| 14 | `DESIGN` | [系统设计案例](zh/14-system-design-cases.md) | [System Design Cases](en/14-system-design-cases.md) | 44 |
-| 15 | `CODE` | [手写实现](zh/15-hands-on.md) | [Hands-on Implementation](en/15-hands-on.md) | 34 |
+| 08 | `AGENT` | [Agent、工具调用与 MCP](zh/08-agents-tools-mcp.md) | [Agents, Tool Use and MCP](en/08-agents-tools-mcp.md) | 59 |
+| 09 | `MM` | [多模态与语音](zh/09-multimodal-voice.md) | [Multimodal AI and Voice](en/09-multimodal-voice.md) | 38 |
+| 10 | `SERVE` | [推理优化与模型服务](zh/10-inference-serving.md) | [Inference Optimization and Serving](en/10-inference-serving.md) | 68 |
+| 11 | `OPS` | [LLMOps 与生产可靠性](zh/11-llmops-reliability.md) | [LLMOps and Production Reliability](en/11-llmops-reliability.md) | 43 |
+| 12 | `EVAL` | [评估与测试](zh/12-evaluation.md) | [Evaluation and Testing](en/12-evaluation.md) | 46 |
+| 13 | `SAFE` | [安全、隐私与治理](zh/13-safety-privacy-governance.md) | [Safety, Privacy and Governance](en/13-safety-privacy-governance.md) | 57 |
+| 14 | `DESIGN` | [系统设计案例](zh/14-system-design-cases.md) | [System Design Cases](en/14-system-design-cases.md) | 46 |
+| 15 | `CODE` | [手写实现](zh/15-hands-on.md) | [Hands-on Implementation](en/15-hands-on.md) | 33 |
 | 16 | `CAREER` | [工程判断与沟通](zh/16-judgment-communication.md) | [Engineering Judgment and Communication](en/16-judgment-communication.md) | 22 |
 
 ## 许可证 / License
