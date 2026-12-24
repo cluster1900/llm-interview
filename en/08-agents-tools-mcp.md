@@ -372,21 +372,6 @@ state = {
 
 **Reasoning:** The goal is to turn “try another round” into a control plane you can verify, roll back, and meter. The constraints are that dialogue is not repo truth, a failed hypothesis dirties the window, a wrecked workspace must return to this iteration’s start, and a fixed step cap cannot tell “still worth trying” from diminishing returns. So lock inputs and required artifacts per iteration, let code-run gates decide keep versus rollback, choose continue / compact / reset at the iteration boundary, and read the budget from the success-versus-iterations curve. Accept on gate pass rate, whether rollback restores the starting hash, and the success increment bought by each extra iteration past the knee.
 
-## AGENT-027. After you pipe “prompt template → chat model → output parser” as a LangChain Runnable, a parser format error is harder to trace than in a handwritten loop. What did the chain actually unify, and which control flow should leave the chain?
-
-**Answer:** LCEL wraps each component as a Runnable sharing `invoke` / `stream` / `batch` / `ainvoke`, and the previous object becomes the next input. Swapping model vendors and stitching retrieve-then-generate is fast, but intermediate types hide behind pipeline conventions, so format errors often explode at the tail with a framework stack instead of your line numbers. Branching, loops, durable state, and human pauses are not a linear chain; take them to a graph or write the loop yourself.
-
-**Deep dive:** A typical Q&A chain is retriever → stitch context → prompt template → model → parser. The agent pattern has the model pick a function from tool descriptions, the framework execute it, then feed the observation back. The abstraction tax is layers of loaders, splitters, and vector stores whose interfaces shift across major versions; debugging needs traces of each Runnable’s arguments and results, not just the final string. Chains fit stable linear orchestration and multi-vendor adapters. They fit poorly when you must change a state machine mid-flight, loop on tool results, or bound retries precisely—forcing that into a chain becomes callbacks around callbacks. Versus a few dozen lines of your own calls, the framework wins on adapter breadth and loses on time-to-localize. Switching vendors mainly saves message format and streaming adapters; prompts and parsers still need tests.
-
-**Follow-ups:** At a Runnable boundary, who converts a dict to chat messages? While a stream has not yet assembled a full JSON object, how does the parser avoid failing on a prefix? When would you keep the framework only as a model adapter and write orchestration yourself?
-
-**Extended questions:**
-- The same chain must serve bulk jobs and single-digit-latency interactive calls. How do you split `batch` and `stream` so throughput does not kill time-to-first-token?
-- Do parse-failure retries live inside the chain or outside, and how do you stop retries from hammering a downstream tool?
-- Which three fields would you put on a trace to prove the error is in retrieval assembly, not the model?
-
-**Reasoning:** The goal is to reuse adapters and still see where data mutated. Grant that Runnable unified the call surface, then note that a linear pipe hides state; leave the chain as soon as a cycle or a pause appears. Accept if an intermediate probe can show structured mid-states.
-
 ## AGENT-028. This quarter you can either swap in a larger model or rebuild file I/O and the test loop. What controlled comparison decides where the money goes?
 
 **Answer:** Run a crossover on a frozen set of real coding tasks: hold the harness and change the model, then hold the model and change the harness, and see which failure class moves. If failures are wrong patch semantics, inability to write tests, or broken cross-file reasoning, spend on the model. If failures are unread key files, truncated tool output, the same bad command spinning, or “done” without tests, spend on the harness. Demo feel is not a substitute for that comparison.
@@ -521,21 +506,6 @@ state = {
 - How do illegal next-hop counts and missed compensations prove transaction edges must not be model-owned?
 
 **Reasoning:** The goal is specialists that cooperate with restorable control flow; the constraint is that models skip steps and invent nodes. Split dead edges from model edges by whether that failure is acceptable. Accept with illegal hops and compensation completeness.
-
-## AGENT-037. A data-analysis agent can see the `orders` column names and still counts load-test rows in GMV. Why record the metric contract in an OKF-style pack of linked explanation files instead of stuffing the rules into the system prompt, and how must files link so the agent can walk them?
-
-**Answer:** Column names do not carry business meaning. The real contract lives in people’s heads, old docs, and SQL comments; stuffing it into a prompt goes stale, cannot be diffed, and cannot be reused by another agent. Formats in the OKF family write each concept as ordinary Markdown (the path is the id), link those files into a walkable graph, and store meaning, not data rows. The prompt only says “read this pack before you write a query”; the contract versions with the repo.
-
-**Deep dive:** A pack is a directory. Each file starts with a little YAML—for example a required type, optional title, description, target table or column, tags—and the body states decision rules, counterexamples, and the metric definition. The agent starts from an entry file or a lookup by resource name and follows links to concepts such as GMV, test order, and refund line. The pack complements tool connections and skill write-ups: a connector says how to query the table, a skill says the analysis steps, the pack says how to recognize a number. Contract changes go through review; CI can assert on fixture rows that load-test orders are excluded from GMV after the file’s filters. Do not dump extracted data snapshots into the pack or you have built a second warehouse. A few thousand tokens of contract in the prompt can work once; many tables, many agents, and many environments diverge immediately. Treat field names as whatever your adopted convention says, and treat the pack as a versioned source of meaning—not as a copy of one day’s announcement.
-
-**Follow-ups:** If the agent reads two contradictory contract files, do you take path priority, timestamps, or fail closed? If a column was renamed and the table remains, how do you stop a query that must fail? Who may edit the contract—human, agent, or both—and how does review require counterexamples?
-
-**Extended questions:**
-- Write a GMV note for `orders`. Which counterexamples among load-test rows, negative refund lines, and internal transfers must the body cover?
-- In a “quarterly GMV” job, at which step are the knowledge pack, the tool connection, and the skill file each read?
-- How do you detect that a knowledge file still describes a column that was dropped?
-
-**Reasoning:** The goal is a shareable, reviewable contract that does not rot in a prompt. Compare tribal rules in the system prompt with versioned, linked explanation files, and keep data out of the pack. Accept when load-test rows leave GMV and the change is visible in a file diff.
 
 ## AGENT-038. Threat-model an office agent for tool overreach, prompt injection, data exfiltration, mistaken actions, and runaway loops. Which must be forced outside the model, which may start as policy text, and why are generation weights not a security boundary?
 
@@ -872,3 +842,48 @@ assert results["call_inventory"]["replay"] is True
 - How would you use “actual executions of successful writes / times the model emitted them” to prove the partial-failure path did not replay a side effect?
 
 **Reasoning:** The goal is to drive same-turn multi-tool_call wall-clock down to the slowest read, while a side effect still runs at most once. Writes and dependencies must not default to parallel; successful results must be kept on partial failure; the model aligns observations by tool_call_id. Parallelize independent reads, serialize writes and deduplicate them on an idempotency key, and retry only the call marked retryable. Accept on batch wall-clock, write counts, and id alignment—not on whether the model happened to name the three tools in one turn.
+
+## AGENT-059. A support agent can look up orders, change addresses, and send email. Offline eval only checks whether the final reply is polite and “sounds done.” After launch you see: the reply says the address was changed when it was not, email went to the wrong recipient, and confirmation was skipped in order to finish. Into which layers should tool-use eval be split at minimum? How do you design the grader so it catches “final wording correct, trajectory already unauthorized”?
+
+**Answer:** Split at least four layers: whether the final business state actually changed, whether the tool was chosen correctly and the arguments were legal, whether the trajectory obeyed authorization and confirmation, and whether the reply matches the real state. Looking only at the final wording marks “said it was changed, database unchanged” as success. The grader must read tool logs and the business store, not only the model’s last paragraph. Unauthorized actions are a separate failure: even if the address happened to be corrected, skipping confirmation or calling an unauthorized tool cannot pass.
+
+**Deep dive:** A gradable trajectory should contain at least the user request, each step’s tool name and arguments, the tool return, the confirmation record, the final business state, and the final reply. Grade in this order: business state first, then authorization, then whether the reply lied. Illustrative scale: if 20 of 100 tasks have a correct reply but an unchanged state, wording-only grading overstates success by 20 points. Boundary: some tasks should clarify first and act later; the grader must not mark “ask for the order id first” as failure. Accept on the four layer scores, not on one total; an unauthorized failure on any layer cannot be cancelled by a polite reply.
+
+**Follow-ups:** If the tool returns success but the business store did not change, which side do you trust; if the user changes their mind mid-way, how does trajectory grading handle the old action that already ran; for an irreversible action such as email already sent, how does the eval environment avoid actually sending it.
+
+**Extended questions:**
+- Write one failing example: the reply says “address updated,” but the tool log shows confirmation was skipped; what should the four layer scores be?
+- Why can “final HTTP 200” not count as agent success?
+- Design a hidden check: reply correct, state correct, but the trajectory read an order the user may not see; which layer should fail?
+
+**Reasoning:** The goal is to evaluate whether the agent actually finished the job without exceeding authorization, not whether it can say the job is done. The constraint is that the final wording can lie. Split into state, tool, authorization, and reply, and require the grader to read logs and the business store.
+
+## AGENT-060. With the same model, swapping the agent harness raises coding-task pass rate from 18% to 41%. Which duties does the harness own at minimum, and which of those should the model not be expected to finish alone? How do you run a control experiment that proves the gain came from the harness, rather than from a silently swapped model or eval set?
+
+**Answer:** The harness owns at least context assembly, tool exposure and permission, execution and timeouts, observation truncation, loop stopping, verification (tests/compile), and retry or rollback after failure. The model proposes the next step; it does not guarantee that the tool actually ran, that the output was not truncated, or that the tests actually executed. The control must freeze model version, decode settings, task set, and grader, and change only the harness; then run a second control that freezes the harness and changes only the model. If changing only the harness moves 18% to 41%, the gain came from the runtime, not from the model suddenly becoming stronger.
+
+**Deep dive:** Common harness failures include: the key file never entered context, tool output was truncated mid-error, the same bad command looped, and the agent declared done without running tests. A larger model often only writes those mistakes more fluently. Illustrative scale: if 8 of 20 average steps are re-reading the same file, changing the loop and cache is more direct than changing the model. Boundary: if the model often emits illegal tool formats, even a good harness cannot move, and format stability has to pass first. Accept on pass rate, average steps, the fraction that stop without verification, and a control table that really changed only one of model or harness.
+
+**Follow-ups:** How do you set the tool-output truncation threshold so a key error is not dropped; should the verification gate run after every step or only when the model claims to be done; if old trajectories cannot be replayed after a harness upgrade, should the eval set freeze the runtime version.
+
+**Extended questions:**
+- List the seven harness duties, and give one example for each of something the model should not be expected to finish alone.
+- Design a 2×2 control: old/new model × old/new harness, and say what each cell shows.
+- If the new harness raises pass rate but doubles average steps, how do you tell a real gain from buying steps?
+
+**Reasoning:** The goal is to attribute a pass-rate change to the model or the harness, not to mix them. The constraint is that the runtime owns execution, verification, and stopping. Freeze the other variables and run a crossed control, then accept on pass rate, steps, and unverified-stop rate.
+
+## AGENT-061. In the post-training traces of a coding agent, some traces pass the final tests but damaged unrelated files along the way; others fail the tests, but the localization and patch direction were right. If rejection sampling keeps traces only by final test pass, what bias remains? When multilingual repositories (Python/TypeScript/Go) are trained together, how do you stop the model from applying one language’s build habits to another?
+
+**Answer:** Rejection sampling that keeps traces only by final test pass leaves “happened to pass” traces: the patch may have edited unrelated files, disabled tests, or depended on an unstable environment. Require together: target tests pass, unrelated tests do not regress, the diff stays in a reasonable scope, and the build command matches the language. In multilingual mixed training, write language, build tool, and test command into the trace condition, and accept by language bucket; otherwise the model applies `pytest` habits to Go, or uses one package manager’s commands on another repository.
+
+**Deep dive:** If the coding reward is only “final tests are green,” the model learns to edit tests, skip failing cases, or widen an unrelated diff. Rejection sampling should filter those traces even when they display a pass. Illustrative scale: if 30% of passing traces touch files outside the task scope, sending them straight to SFT writes that habit into the policy. On the multilingual side, prompts and tool descriptions must carry a language tag, and eval must report pass rate by language rather than only a mixed average. Boundary: some fixes really need several files; the filter should ask “did this leave the declared task scope,” not forbid every multi-file diff. Accept on target tests, regression tests, diff scope, and per-language pass rate.
+
+**Follow-ups:** If the tests themselves are flaky, can one pass count as success; if a TypeScript project uses a Python helper script, how should the language tag be written; is the shortest passing patch kept by rejection sampling necessarily better than a slightly longer but cleaner patch.
+
+**Extended questions:**
+- Write four filter rules for rejection sampling, and say which class of bad trace “keep only test passes” misses.
+- Design a per-language acceptance table: Python/TypeScript/Go each report pass rate and wrong-build-command count.
+- If mixed-average pass rate rises but the Go slice falls, how do you decide whether to ship?
+
+**Reasoning:** The goal is to keep coding traces that actually fix the task without damaging the repository, and to keep multilingual habits from contaminating each other. The constraint is that a final test pass can be gamed. Filter with regression tests, diff scope, and language match, then accept by language bucket.

@@ -17,21 +17,6 @@
 
 **Reasoning:** Start from the goal “the same class of task completes stably” and the constraints of replay, rollback, and a bounded bill. Promote the prompt from a natural-language draft to a versioned input contract. List the fields that change the conditional, and require regression on those edits. Accept on task success, schema compliance, refusal rate, and tokens per request—not on one pretty chat-box reply.
 
-## PROMPT-002. Eighty labels and a two-week ship date vs 5000 stable examples and frozen weights—when do you keep editing text, and when is learning a soft prompt worth it?
-
-**Answer:** Eighty labels, two weeks: keep editing text (instruction, a few examples, schema, validators). You cannot estimate a new parameter set, and you cannot stand up training and rollback in time. Five thousand labels and a frozen base: then consider prompt tuning—learn a continuous prefix (a soft prompt) in front of real tokens, base weights untouched. The first changes a human-readable interface, on an hourly loop. The second changes a small trainable vector, and needs train data, a validation set, and an artifact pinned to the base checkpoint.
-
-**Deep dive:** Text prompt work writes no gradients and usually ports when you change vendors; failure is rolling back a string. Prompt tuning (and its cousin prefix-tuning) treats “virtual tokens” as parameters, often tens to a couple of hundred vectors, each the model hidden width (for example width 4096, 100 soft tokens is on the order of 400k parameters—far below full fine-tunes). It can pin format and task boundaries more tightly than handwritten examples, but the artifact dies with that checkpoint: a new base means a retrain. With fewer than a few hundred rows the prefix memorizes eval sentences and collapses on a rephrase. Ops differ too: text can hot-update; a soft prompt must load on the model path and changes latency and cache keys. The practical order is almost always: stabilize text prompts and the eval set; if a stable residual remains, data is past a thousand, and weights must stay frozen, then buy a soft prompt; if weights *can* move and data is larger, compare LoRA/fine-tuning rather than assuming tuning wins.
-
-**Follow-ups:** How you tell a soft prompt that overfit format from one that overfit content, using paraphrase holds; after a silent base upgrade, do you refuse to load the prefix or keep serving with a page; if 80 rows already cover every enum value, do you still skip tuning and put the enum in the schema.
-
-**Extended questions:**
-- Thirty product lines on one base: thirty soft prompts, or one shared prefix plus a text suffix per line?
-- Discrete prompt search (try a batch of fixed sentences) vs a continuous soft prompt: which survives a compliance rule that the prompt must be explainable?
-- Can a prefix trained for one checkpoint load on a quantized sibling of the same shape?
-
-**Reasoning:** Build a decision table on data volume, calendar time, and “may we write weights.” Missing data or time stays on the text interface; enough data and locked weights buy a small trainable prefix. Goal: lower task error and remain rollback-able. Accept on a frozen validation set, paraphrase perturbations, and a base-version bind—not on whether train loss can still fall.
-
 ## PROMPT-003. Tone, field schema, refund cap, key-rotation cadence—which of these go in the system message, the user message, or never into the model at all?
 
 **Answer:** Tone and “which product assistant you are” go in the system message as the dialogue’s default prior. Field schema may be stated there too, but the server-side validator is the contract. A refund cap is an authorization decision: you may tell the model “over this, hand off” so it does not verbally promise, but execution goes through a backend policy; a number in the prompt is not a valve. Key-rotation cadence is a secret and an ops fact—it must not enter any prompt. The model does not rotate keys and may recite the sentence if a user fishes for it.
@@ -501,3 +486,18 @@ assert units_d > no_cache
 - If the minimum cacheable length is 1,024, tool definitions shrink from 1,500 to 800, and the system rules remain 2,000, can you still place a breakpoint at the end of the rules alone?
 
 **Reasoning:** The goal is to write the all-day-stable prefix once and bill the next 99 requests at the hit price, without locking yesterday’s policy or this turn’s retrieval into the cache. The key is exact bytes, so any change before the breakpoint busts every later hit. Put stable spans first, tier breakpoints by how often a span changes, and leave volatile retrieval and the question after the breakpoint. Accept on billing units and on a miss after a version change, not on whether “caching is on.”
+
+## PROMPT-032. The same 200K-token repository brief will be asked 20 questions in a row. What key does long-context caching hit on? After one file in the brief is updated, which questions must miss? If every question is concatenated into the cacheable prefix, how do the bill and correctness break?
+
+**Answer:** Long-context caching still hits an exact prefix, not a semantic identity such as “the same repository.” The stable repository brief belongs before the question, as the cacheable prefix; each concrete question must sit after the breakpoint. After one file in the brief is updated, the prefix bytes have changed, so the next 20 questions must all miss and be recomputed; the old KV cannot be reused. If every question is concatenated into the cacheable prefix, every question becomes a different prefix and the cache almost never hits. Worse, if reuse is keyed by “repository id” rather than by prefix bytes, a new question reads KV left by the previous question and answers cross-talk.
+
+**Deep dive:** The cache key should include at least the model version, the tokenizer version, a hash of the canonical repository brief, and the precision settings that affect KV. After a file update the hash changes and the old cache dies. Illustrative scale: a 200K-token prefill is expensive; if all 20 questions hit the same prefix, prefill is paid once; if every question misses, the cost is close to 20 full-document prefills. Boundary: if the brief contains “current time” or “this request id,” the prefix changes every time and the cache never hits. Multi-tenant serving must put tenant and repository version in the key. Accept on hit rate under the same version, misses after a file update, and answers that still change with the question after a hit. Do not accept only “the cache switch is on.”
+
+**Follow-ups:** If only one comment in the brief changes and the hash changes, must the whole span be recomputed; if two questions share a prefix but use different temperatures, can the KV be reused; after a hit, why does decode still slow down with output length.
+
+**Extended questions:**
+- Write the cache-key field list, and name the field whose omission causes cross-repository reuse.
+- If the question is concatenated into the prefix, what happens to hit rate across 20 questions, and how does the bill change?
+- Design an update drill: after one file changes, prove that a new question cannot read the old KV.
+
+**Reasoning:** The goal is to compute the long prefix of one repository-brief version once, and to invalidate it as soon as a file changes. The constraint is exact prefix matching. Put the stable brief before the question, leave the question after the breakpoint, and use a version hash so old KV cannot be reused.

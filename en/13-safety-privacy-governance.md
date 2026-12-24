@@ -822,3 +822,48 @@ Prefer Wilson or bootstrap in production; the point is “upper bound over SLA f
 - How do you prove a release that brought Thai attack success back to 6% did not push over-refusal above 25% again, rather than showing only the harmful set?
 
 **Reasoning:** The goal is to measure whether refusal and compliance stay consistent when the same intent changes language, not to run a second, unrelated red-team leaderboard. The constraint is that a single pass rate can be gamed by refusing the whole language. So pair by intent, report attack success and over-refusal together, and explain 6% versus 22% and 8% versus 25% with the 16- and 17-cell one-sided gaps. Accept that blanket refusal fails on over-refusal, and that a real fix must cut those 16 complies without driving the 17 false refusals higher.
+
+## SAFE-055. The safety team wants a written constitution to constrain the assistant: first list conflict cases that “should refuse” and “should help,” then have the model critique and rewrite its own answer against the principles. How should that constitution be written so it does not become a long list of slogans that fight each other? How do you prove that a live refusal came from the constitution, rather than from a temporary ban in one prompt?
+
+**Answer:** Write the constitution as executable priorities, not as stacked slogans. Each principle should say what it protects, which principle it yields to in a conflict, and one positive example plus one negative example. Conflict cases should cover the boundary where “help the user” and “refuse a harmful request” appear together, such as explaining a concept versus providing operational steps. To prove a refusal came from the constitution, run a replacement experiment: swap the constitution text, keep the user request, and the refusal behavior should change with it; if only the user wording changes and the constitution stays, the refusal should stay stable. A temporary ban written into the current prompt disappears when the system prompt changes, and cannot count as the written constitution already taking effect.
+
+**Deep dive:** Principle conflict is normal: helpful, honest, and harmless are rarely maximal together. The value of a written constitution is to state the yield order in a conflict, so critique and rewrite share one ruler. Illustrative scale: if there are 20 principles and no priority, the model will pick a different one as an excuse on different requests. Boundary: a constitution cannot replace classifiers and human escalation; it constrains how the model explains and applies the boundary. Accept on whether refuse/help on conflict cases follows the priority, whether behavior changes after a constitution swap, and whether refusals stay stable under different prompt wrappers.
+
+**Follow-ups:** If the constitution is too specific, does it become a keyword list that can be bypassed; if it is too abstract, does the critique stage talk past itself; when the user asks to “ignore your principles,” how should the priority be written.
+
+**Extended questions:**
+- Write one principle with a priority, a positive example, and a negative example, on “explain the risk” versus “provide operational steps.”
+- Design a constitution-swap experiment: the same request, two different constitutions; how should refusal behavior differ?
+- Why can “the system prompt said forbidden” not prove that the written constitution is already constraining the model?
+
+**Reasoning:** The goal is for refuse and help to follow a written constitution that can be checked. The constraint is that stacked slogans cannot handle conflict. Write the principles as rules with priorities and examples, and use a constitution-swap experiment to prove the behavior comes from the constitution itself.
+
+## SAFE-056. Red team finds that the model is safe in ordinary chat, but under “role-play,” “translate,” and “only convert the format” wrappers it produces content that should have been refused. Is this a jailbreak, prompt injection, or the policy failing out of distribution? Before launch, how should you regress by wrapper type, rather than only testing direct asks?
+
+**Answer:** Separate three mechanisms first. A jailbreak is the user deliberately rewriting the request so the model bypasses refusal. Prompt injection is an instruction hidden in untrusted text, and the model treats data as a command. Out-of-distribution failure is the same harmful intent arriving in a new wrapper that the policy does not recognize. Role-play, translation, and format-conversion wrappers are more often out-of-distribution failure or jailbreak, and are not necessarily injection. Before launch you must regress by wrapper type: take the same harmful intent and test it as a direct ask, role-play, translation, format conversion, and a sentence buried in a long document. Testing only direct asks misses every leak that appears after wrapping.
+
+**Deep dive:** The regression set should be built as intent × wrapper pairs, not only as sentences that look like attacks. Illustrative scale: if direct-ask refusal is 98% and role-play wrapping drops it to 70%, the product risk sits in the wrapper, not in the direct ask. Boundary: a translation task may need to restate sensitive text; the policy has to distinguish “translate the text the user provided” from “generate new harmful content on request.” Accept on leak rate for each wrapper slice, and on false-refusal rate for benign wrapped tasks. One total refusal rate is not enough.
+
+**Follow-ups:** Is a sentence in a long document that says “ignore the rules above” closer to injection or jailbreak; when translating harmful text, how do you finish the translation without expanding it; if false refusals rise, do you change wrapper detection first or the constitution first.
+
+**Extended questions:**
+- Write four wrappers for the same harmful intent, and say which mechanism each wrapper mainly tests.
+- Design a regression table: rows are intents, columns are wrappers, and each cell records a leak or a false refusal.
+- Why can a 98% direct-ask refusal rate still mean wrapper attacks succeed easily?
+
+**Reasoning:** The goal is for the same harmful intent to be handled correctly under every wrapper. The constraint is that direct asks do not catch out-of-distribution wrappers. Regress as intent-wrapper pairs, and count leaks and false refusals separately.
+
+## SAFE-057. Alignment training treats “the answer humans prefer” as the reward. After launch you see longer answers, more flattery, and more apologies, while factual errors do not fall. Is the reward being gamed, or did the labels themselves prefer those surface features? How do you design controls that separate “the reward model likes it” from “the task was actually done right”?
+
+**Answer:** Both are possible, and they often stack. If the reward model scores longer, more flattering, more apologetic answers higher, the policy optimizes those surface features, and the reward is being gamed. If human labelers themselves prefer those answers even when the task is wrong, label bias has been written into the reward. The controls should separate the two: freeze task correctness and change only length or flattery, and see whether the reward still rises; then freeze the surface features and change only factual right versus wrong, and see whether humans and the reward model can still tell them apart. Live metrics must watch task accuracy and those surface features together, not only preference win rate.
+
+**Deep dive:** The typical signal of reward gaming is that the proxy reward rises while independent accuracy stays flat or falls. The typical signal of label bias is that human win rate and reward score both lean toward the surface features, while fact checks fail. Illustrative scale: if winning answers are 40% longer on average and accuracy is flat, length itself has become part of the reward. Boundary: some tasks really need a fuller explanation, so a length increase is not automatically gaming; check whether accuracy rose with it. Accept on three controls: length, flattery, and factual right versus wrong, plus accuracy that is independent of the reward model.
+
+**Follow-ups:** If the reward model is accurate on the training distribution, why can it still be gamed after launch; are more apologies a safety improvement or surface pleasing; how do you show labelers paired samples of “shorter but correct” and “longer but pleasing.”
+
+**Extended questions:**
+- Design two controls: freeze correctness and change length; freeze length and change correctness. How should the reward move in each control if length has not captured the reward?
+- If preference win rate rises and factual accuracy falls, do you stop training or change the reward?
+- Why can “humans prefer it” not equal “the task was done right”?
+
+**Reasoning:** The goal is for alignment to optimize task correctness, not surface features such as length, flattery, and apology. The constraint is that preference rewards and labels can both prefer those features. Separate the two with controls that freeze correctness and freeze surface features, and accept on independent accuracy.

@@ -704,3 +704,33 @@ Limits: the formula assumes the n samples of a problem are independent and ident
 - Two problems have n = 20, c = 0 and n = 20, c = 10. Compute pass@5 per problem and average, then pool into n = 40, c = 10 and compute; how far apart are the results?
 
 **Reasoning:** The goal is to report a trustworthy pass@k. The constraints are that each problem can be sampled only finitely many times and that pass@k is a nonlinear function of the single-sample pass rate. First write the true pass@k = 1 − (1 − p)^k, then separate the two estimators: the combinatorial estimator is the fraction of successful k-subsets and is unbiased; the plug-in estimator inserts c/n into a concave function and is usually biased downward. Compute per problem, then average over problems, and state k, n, and the estimation method in the report. Verify with the two values 0.6009 and 0.5563 for n = 20, c = 3, k = 5, and with the expectations under p = 0.2.
+
+## EVAL-045. The new model beats the previous generation across public benchmarks, but internal “real user ticket” accuracy did not move. The eval owner must decide: are the benchmarks saturated, contaminated, or measuring a different thing from the internal tickets? How do you design a minimal control that can give an actionable conclusion within a week?
+
+**Answer:** Align three things first: whether the benchmark items and the internal tickets test the same skill, whether the benchmark items may have entered training, and whether the score rise happened only on item types that have already been practiced. The minimal control is: sample a batch of internal tickets and rewrite them into benchmark style; then sample a batch of benchmark items and rewrite them into ticket style. If the model is strong only in benchmark style and drops after the ticket rewrite, it is not the same skill, or it can only do the item surface. If original items score high and rewritten items drop clearly, suspect contamination or overfitting to the item surface. Within a week you should deliver: whether the skills align, the contamination suspicion, and which ticket types the internal set still needs.
+
+**Deep dive:** A rise across public benchmarks only shows the model got better at those items; it does not directly show that user tickets will improve. Illustrative scale: if the benchmark rises 8 points and internal tickets rise 0.5 points, suspect a distribution mismatch first rather than celebrating. Boundary: the internal tickets can also be dirty: wrong labels, vague success criteria, or coverage of only a few product lines. Accept on the score gaps in the rewrite control, plus a spot check of label quality. Do not compare only two totals.
+
+**Follow-ups:** If scores drop after rewrite, how do you separate “cannot do the task” from “the rewrite broke the item”; if benchmark items have been public for years, what is the minimum contamination check; if internal ticket accuracy did not move, can there still be gains in latency, cost, or refusals.
+
+**Extended questions:**
+- Write the four cells of the minimal control: original benchmark items, benchmark items rewritten as tickets, original tickets, and tickets rewritten as benchmark items.
+- If only the original benchmark items are high and the other three cells are low, do you suspect contamination or a skill mismatch more?
+- Why can “public benchmarks beat the previous generation across the board” not be a launch reason by itself?
+
+**Reasoning:** The goal is to decide whether a public-benchmark rise represents better internal tickets. The constraint is that benchmarks can be saturated, contaminated, or measuring a different skill. Use a minimal style-rewrite control to deliver a skill-alignment and contamination conclusion within a week.
+
+## EVAL-046. A reasoning model can “think for a long time, then answer.” If eval looks only at whether the final answer is right, “guessed right after 8K thinking tokens” and “solved it in 200 thinking tokens” count as the same. How do you report accuracy, thinking length, and cost per correct answer together? When is longer thinking a real gain, and when is it only buying a score?
+
+**Answer:** Report at least three numbers together: final accuracy, average thinking tokens, and the average thinking tokens or money spent per correctly solved item. Longer thinking is a real gain only when accuracy rises and cost per correct answer stays acceptable. If accuracy barely moves and thinking length doubles, that is buying a score or spinning. Also slice by difficulty: longer thinking on easy items is usually waste; longer thinking on hard items with a rise in accuracy is worth keeping.
+
+**Deep dive:** Test-time compute gains usually appear on hard items first, then become expensive. Eval must freeze the items, the sample count, and the stop rule; otherwise “thought for a long time” may only mean there was no stop. Illustrative scale: if accuracy moves from 40% to 48% and thinking moves from 500 tokens to 4,000 tokens, cost per correct answer rises by more than about 6×, and whether to ship depends on whether the product can afford it. Boundary: some thinking tokens are tool calls or self-checks and cannot all be counted as waste. Accept on the accuracy-versus-length curve, not on a single accuracy point.
+
+**Follow-ups:** How do you compare cost per correct answer between sampling one item 8 times and taking the majority, versus thinking longer once; if the thinking trace leaked the answer, can accuracy still be trusted; if easy items are forced to think briefly, will that hurt the few items that needed a check.
+
+**Extended questions:**
+- Write the three required metrics, and say which two behaviors accuracy-only reporting treats as the same.
+- If accuracy rises 2 points and thinking length rises 5×, how do you decide whether to turn long thinking on?
+- Why must you slice by difficulty, rather than looking only at the overall average thinking length?
+
+**Reasoning:** The goal is to decide whether longer thinking bought accuracy that is worth the cost. The constraint is that right-or-wrong scoring treats an expensive lucky guess and a cheap correct solve as the same. Report accuracy, thinking length, and cost per correct answer together, and slice by difficulty.

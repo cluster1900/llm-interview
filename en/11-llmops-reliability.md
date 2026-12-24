@@ -623,3 +623,33 @@ A long summary that was waiting must still clear the high watermark after a refu
 - Which of hit rate, TTFT, and tool-parse failures belong in the release gate, and which only on the on-call dashboard?
 
 **Reasoning:** The goal is to change a template or tokenizer safely without touching weights. The constraints are that prefix KV is sensitive to byte layout, historical ids are sensitive to tokenizer version, and a sudden hit-rate drop may be correct. So pin both hashes in the key, store history as text plus versions, let the canary check parsing and truncation rather than latency alone, and drain old prefixes on the switch. Accept that a wrong key would attach 1,200 to 1,280, that a correct key raises prefill from 720 to 2,000, and that an id-only session that grew is blocked rather than silently truncated.
+
+## OPS-042. After the training cluster grows past ten thousand cards, you see “loss jumps and then comes back,” “the same checkpoint does not match on rerun,” and “a few cards slowly drift.” How do you separate silent hardware errors, communication timeout retries, and occasional duplicate samples in the data pipeline? In the on-call handbook, which class must stop training immediately?
+
+**Answer:** First check whether the symptom is reproducible, whether it concentrates on a few cards, and whether the numbers show NaN or abnormally large gradients. Silent hardware errors often look like this: the same input is occasionally computed wrong on one card, a rerun does not match, and the errors concentrate on a fixed node. Communication timeout retries often look like this: step time suddenly stretches, the log shows retries, and the numbers still match after a successful retry. Occasional pipeline duplicates often look like this: some samples’ gradient contribution suddenly doubles, loss jumps, but after a data-shard change the jump no longer appears on the same card. Training must stop immediately for unreproducible numeric drift, NaN, or suspicious weights already written into a checkpoint. A recoverable communication retry can be isolated and watched first, but evidence must be kept.
+
+**Deep dive:** At ten thousand cards, low-probability faults become daily events. The on-call handbook should say how to catch the bad card, how to rerun a short known input, and how to compare checkpoint hashes. Illustrative scale: if 0.1% of cards hit one silent error per day, a ten-thousand-card cluster will see it almost every day. Boundary: a loss jump can also come from learning rate, data-mix ratio, or a normal hard sample, and cannot always be treated as hardware failure. Accept on whether the rerun matches, whether the error binds to a card, and whether the checkpoint is already contaminated. A contaminated checkpoint cannot remain a restore point.
+
+**Follow-ups:** How do you use “same checkpoint, same batch, rerun 100 steps” to judge a silent error; after a successful communication retry, why still check the gradient norm; if a data duplicate happens in only one loader process, how do you avoid killing the whole node by mistake.
+
+**Extended questions:**
+- Use a table to separate the three fault classes: bound to a card or not, reproducible or not, and numeric drift or not.
+- Which class must stop training immediately, and which class can be isolated and watched first?
+- Why can “the loss came back by itself” not prove the cluster is already healthy?
+
+**Reasoning:** The goal is to separate hardware, communication, and data faults quickly in ten-thousand-card training. The constraint is that low-probability faults become daily events, and a contaminated checkpoint ruins later restore. Classify by card binding, reproducibility, and numeric drift, and stop immediately when numbers have drifted or the checkpoint is suspicious.
+
+## OPS-043. The inference service must isolate tenants: tenant A’s long-prefix cache must not be hit by tenant B, and tenant A’s tool credentials must not appear in tenant B’s logs. How should the cache key, log redaction, and incident debugging be designed together? After a cross-tenant incident, how do you prove the hole is closed, rather than only that the service was restarted?
+
+**Answer:** The cache key must include the tenant id and the version information that affects the prefix; a hash of the prompt text alone is not enough. Logs are redacted by default: tool credentials, session tokens, and raw personal data do not enter ordinary logs, and debugging uses a controlled audit channel. Incident debugging can look at tenant id, request id, and error code, but cannot dump full prompts and secrets into shared logs for convenience. To prove the hole is closed, run a cross-tenant drill: write tenant A’s prefix into the cache, then send tenant B the same text, and it must miss; then check that tenant B’s logs contain none of tenant A’s credentials. Restarting the service cannot prove isolation has been restored.
+
+**Deep dive:** The most common cross-tenant holes are: the cache key omitted the tenant, logs turned on full text for debugging, and shared batching packed two tenants’ requests together while sharing state. Illustrative scale: when prefix-cache hit rate is high, a key that omitted the tenant makes cross-tenant reads frequent, not rare. Boundary: whether multiple users inside one tenant share a prefix is a separate product-permission decision, and cannot default to sharing across the whole tenant. Accept on cross-tenant cache misses, a log spot check with no credentials, and batching state that does not cross tenants.
+
+**Follow-ups:** After the tenant id is added to the cache key and hit rate falls, how do you still reuse a public system prompt under isolation; when debugging must see the original text, who may open the audit channel; can a shared system prompt be cached across tenants.
+
+**Extended questions:**
+- Write the minimum fields the cache key should contain, and say what happens if the tenant id is omitted.
+- Design the two steps of a cross-tenant drill: cache miss, and no credentials in logs.
+- Why can a service restart not count as evidence that a cross-tenant incident is already fixed?
+
+**Reasoning:** The goal is for cache, logs, and debugging not to leak across tenants. The constraint is that a high-hit-rate cache leaks frequently once the key omits the tenant. Put the tenant in the cache key, redact logs by default, and prove the hole is closed with a cross-tenant drill.

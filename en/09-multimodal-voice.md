@@ -541,3 +541,33 @@
 - How would you test, with the pairs “same cell, adjacent frames” and “same frame, adjacent cells,” that the temporal and spatial axes were not swapped?
 
 **Reasoning:** The goal is for later text to attend to visual patches by spatial adjacency, and for video to attend by time, rather than by reading-order distance. The constraints are that text must still degrade to 1D RoPE, and that position indices must not grow with grid area. So split rotation into (t, h, w), hold t constant on an image, step t per video frame, and start each modality at one past the previous max. Accept the 2×3 case on later-text 7 versus 10 and on the row-wrap no longer being distance 1, and the 16×16 case on 260 shrinking to 20.
+
+## MM-037. The product is moving from “turn the image into a text caption, then hand the caption to a text model” to native multimodality: image patches enter the same sequence directly. After the switch, which errors change from “the caption was wrong” to “the image was never seen”? How should resolution, visual-token budget, and the text window be set together so one image does not crowd out every retrieved document?
+
+**Answer:** The typical cascade error is that the vision model captions the image wrong, and the text model then answers from the wrong caption. The typical native-multimodal error becomes: visual tokens never entered the sequence, position ids were wrong, resolution was too low to read small text, or the image filled the window and retrieved documents were truncated. Resolution and visual-token budget should follow the task: small price-tag text needs a higher resolution tier, while scene classification can use a lower one. The text window must keep a hard budget for the system prompt, retrieval, and the answer; image tokens cannot occupy the window without a limit.
+
+**Deep dive:** The native path is slice the image, project, and insert into the sequence. Token count grows roughly with the square of resolution: double the resolution and the patch count roughly quadruples. Illustrative scale: one image with 1,000 visual tokens in an 8K window leaves about 7K for retrieval and history; four images at once empty the text side. Boundary: native multimodality still needs OCR or a dedicated detector for tiny text and SKUs; “can see the image” does not mean “can read an 8-pixel price tag.” Accept on: image-grounded answers when an image is present, no invented scene when the image is missing, the resolution tier on small-text tasks, and retrieved documents still fitting in the window.
+
+**Follow-ups:** When the vision model is already strong, can the cascade still be cheaper; with multiple images, how do position ids keep the two images’ patches from colliding; when retrieved documents are truncated, do you lower image resolution first or drop retrieval passages first.
+
+**Extended questions:**
+- With an 8K window, a 1K system prompt, 1K reserved for the answer, and 1,024 visual tokens for one image, how many retrieval tokens can still fit?
+- Design three regressions: pure text does not drop, an image must be used when present, and a missing image must be admitted as unseen.
+- Why can “the caption text looks complete” not prove that the cascade is more faithful than the native path?
+
+**Reasoning:** The goal is for the image to actually enter reasoning without crowding out the text context that is still required. The constraint is that visual tokens grow quickly with resolution. Choose the resolution tier by task, keep a hard text budget, and accept on image-grounded answers and no invented scene when the image is missing.
+
+## MM-038. A 30-minute meeting recording must answer “who opposed the budget at minute 18.” If every frame is turned into visual tokens, both the window and the bill explode. How should offline indexing, sparse frame sampling, and online localization divide the work? How do you prove the answer used the picture and speech from that time span, rather than guessing from meeting common sense?
+
+**Answer:** The offline stage should build a timestamped index: sampled frames, transcript, speakers, and slide text. The online stage first localizes candidate spans from the question and time cues, then sends only those spans’ frames and transcript into the model. Putting every frame in the window is both expensive and buries the key two minutes. To prove the answer used that span, run a time intervention: replace the picture or transcript at minute 18, and the answer should change; if the answer stays the same after the replacement, the model guessed from common sense.
+
+**Deep dive:** Frame sampling cannot use only a fixed interval: speaker changes, slide changes, and long static stretches need different densities. The transcript carries “who said what”; the picture carries “what was written on the screen, and who was present.” Illustrative scale: 30 minutes at 1 frame per second is 1,800 frames; if each frame becomes hundreds of visual tokens, that far exceeds an ordinary window. Localize to 1 or 2 minutes first, then read closely, and the cost becomes controllable. Boundary: transcript alone misses “the budget table on the screen”; picture alone misses speech from someone off camera. Accept on time-localization error, answer change after the replacement intervention, and whether the cited timestamp falls inside the evidence span.
+
+**Follow-ups:** If the question gives no time and only says “the time someone opposed the budget,” how does the index recall candidate spans; when the transcript mishears a name, can the picture correct it; if sampling is too sparse and misses a 2-second opposing gesture, how does eval catch that.
+
+**Extended questions:**
+- Write the minimum fields the offline index must store: timestamp, transcript, speaker, frame reference, and slide text.
+- Design one replacement intervention: change only the minute-18 transcript, and say how the answer should change.
+- If the model names the right person but the timestamp is 6 minutes off, do you mark it correct or wrong?
+
+**Reasoning:** The goal is to localize the correct span in a long video and answer from that span’s evidence. The constraint is that putting every frame in the window is not feasible. Build a timestamped index offline, localize first and read closely online, and use a replacement intervention to prove the answer depends on that span.

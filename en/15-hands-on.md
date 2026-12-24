@@ -194,43 +194,6 @@ def reshard(cpu_kv, meta, new_tp, rank):
 
 **Reasoning:** The goal is a paused session that still attends the same KV groups after a TP change. Local indices are not portable, and misalignment does not raise. So the blob carries global group ids, axes, RoPE, and dtype; gather to 8 groups on CPU, then cut. Accept with cross-device logits or entity-copy probes, not with “it loaded”.
 
-## CODE-007. Besides temperature and nucleus sampling you must implement typical sampling (typicality offset by next-step entropy). Which extra statistic do you track each step, and which class does it injure first on JSON extraction / chitchat / code completion?
-
-**Answer:** After temperature softmax, each step computes the distribution entropy `H=−Σ p log p` and each candidate’s information `I=−log p`; the typicality offset is `|I−H|`. Keep a nucleus of the smallest offsets (or drop `|I−H|>τ`), then renormalize and sample. JSON extraction breaks first on structural keys and enum values: a rare but required key is “too surprising” and is dropped, or a peaky `" {` is “too predictable” under a fixed τ and is dropped. Chitchat first loses proper names and specifics, so replies become stock phrases. Code completion first replaces rare-but-correct identifiers/APIs with more “ordinary” local names.
-
-**Deep dive:** The extra statistics are this step’s `H` and `|I−H|` for every still-live token; do not bake them into one prior mixed with temperature and nucleus mass `p`. When `H` is low (peaky), `I_mode` is also low and a small fixed τ can call the mode “atypical” and drop commas, quotes, `{`. When `H` is high (flat), a correct long-tail key has `I` far above `H`, so sort-by-offset plus a mass nucleus drops it first. JSON is sensitive at both ends, so it cracks first. Chitchat wants some surprise, but person names and one-off digits in an order sit in the tail and look atypical. Rare APIs and locals in code behave the same; frequent keywords usually survive. Suggested order: temperature → compute `p,H,I` → typicality filter → (optional) one more nucleus on remaining mass, so the filter is not a second temperature. Log `H` every step so you can see later whether JSON was filtered out on key-name steps.
-
-```python
-import numpy as np
-
-def typical_filter(logits, temperature=0.8, mass=0.9, tau=None):
-    z = logits / max(temperature, 1e-6)
-    z = z - z.max()
-    p = np.exp(z); p = p / p.sum()
-    logp = np.log(np.clip(p, 1e-12, 1.0))
-    H = float(-(p * logp).sum())
-    dev = np.abs(-logp - H)
-    if tau is not None:
-        keep = np.flatnonzero(dev <= tau)
-    else:
-        order = np.argsort(dev)
-        cut = int(np.searchsorted(np.cumsum(p[order]), mass)) + 1
-        keep = order[:cut]
-    if keep.size == 0:
-        keep = np.array([int(p.argmax())])
-    p2 = p[keep]; p2 = p2 / p2.sum()
-    return keep, p2, {"entropy": H}
-```
-
-**Follow-ups:** On a step with `p_max≈0.99`, who drops the mode first — fixed τ or sort-by-offset then a mass nucleus; if you slide-average `H` across steps to adapt τ, will JSON’s peaky steps be biased by chitchat steps; if only one token remains after the filter, do you emit it or fall back to ordinary nucleus.
-
-**Extended questions:**
-- On frozen JSON gold, plot `H` on key-name steps versus whether the token was filtered — how do you prove the crack is the typicality nucleus and not temperature?
-- If chitchat drops proper names, is a “never filter an already-mentioned entity” table enough, or should those tasks disable typical sampling?
-- If you enable typical sampling only on whitespace/identifier steps and disable it on bracket steps, which class of symbols do you injure less than always-on?
-
-**Reasoning:** The goal is an entropy-aligned typicality filter, with structured output expected to break first. Each step must carry `H` and `|I−H|`, and both peaks and long tails can be cut by the same ruler. So log the statistic per step, and use different gold (JSON / chitchat / code) to see who cracks first, not average fluency.
-
 ## CODE-008. You must hand-write top-p (nucleus) in the decode loop: one step of logits, `p=0.9`, temperature T. After sorting, does the token that crosses the mass threshold stay in the nucleus? How do you handle T=0, two tokens tied, and logits that differ by hundreds before softmax, and what does each unit test assert?
 
 **Answer:** Do a numerically stable softmax at temperature T, sort probability descending (break ties by token id ascending), take the shortest prefix whose cumulative mass is ≥ p — **including** the token that first pushes the sum across p — then renormalize on that nucleus and sample. For T≤0 skip the nucleus and argmax (lowest id on a tie). Subtract max(logits) before exp so the softmax cannot overflow to inf. p≤0 keeps only the top token; p≥1 keeps everyone. Tests use a tiny vocabulary and deterministic assertions, not “it looks diverse.”
