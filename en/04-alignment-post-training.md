@@ -579,3 +579,56 @@ Boundaries against neighboring methods: the DPO implicit reward is β log(π_θ/
 - Design a verifier-bottleneck alert: queue time, timeout rate, and trainer idle time.
 
 **Reasoning:** The goal is for sampling, grading, and updates in large-scale reinforcement to run in parallel under a consistent version. The constraint is that old-policy trajectories cannot be treated as current-policy data, and the verifier can become the bottleneck. Align both sides with a version id, clip or drop stale trajectories, and scale and monitor the verifier separately.
+
+## ALIGN-035. The preference pairs are already labeled, yet later in training the winner’s gap over the loser keeps widening and the policy clearly drifts from the reference model. Toward which finite value does IPO, from Azar and coauthors in 2023, pull that gap? How is the paper’s paired loss written? The winner’s policy log-probability is −1.2 and its reference value is −1.6; the loser’s policy log-probability is −2.0 and its reference value is −1.5. What are the gap h, the target, and the loss? If h is already 1.0, 2.5, or 0.0, what is the loss? On the same h values, does the comparison loss −log σ(2h) keep shrinking as h grows? Why does the squared loss pull back after crossing the target, while the comparison loss does not? How should the paper’s τ be aligned with a β that some implementations write, so the target is not inverted?
+
+**Answer:** IPO still keeps a reference model. The gap is h = [log π(winner) − log π_ref(winner)] − [log π(loser) − log π_ref(loser)]. The paper uses τ for the regularization strength, and the paired loss is (h − 1/(2τ))², which pulls h toward the finite value 1/(2τ) rather than letting the gap grow without end. This question sets τ = 0.5, so the target is 1/(2×0.5) = 1.0. Substituting the log-probabilities: the winner side is −1.2−(−1.6) = 0.4, the loser side is −2.0−(−1.5) = −0.5, so h = 0.4−(−0.5) = 0.9, and the loss is (0.9−1.0)² = 0.01. At h = 1.0 the loss is 0; at h = 2.5 the loss is 2.25; at h = 0.0 the loss is 1.0. The comparison loss uses coefficient 2 only to show the curve shape on the same h, and that 2 is not the paper’s τ. −log σ(2h) at h = 0.9, 1.0, 2.5, and 0.0 is about 0.1530, 0.1269, 0.0067, and 0.6931, and it shrinks as h grows. After h crosses 1.0, the squared loss grows again, so an oversized gap is pulled back. The comparison logistic loss keeps shrinking as the gap grows, and when preferences are nearly one-sided the policy can move farther and farther from the reference model. If an implementation writes the target as 1/(2β), that β matches the paper’s τ, not the reciprocal of τ. Read the trainer’s formula before substituting numbers.
+
+**Deep dive:** The gap, the squared loss, and the comparison loss can be computed in this order:
+
+```python
+import math
+
+def logistic(z):
+    if z >= 0.0:
+        tail = math.exp(-z)
+        return 1.0 / (1.0 + tail)
+    tail = math.exp(z)
+    return tail / (1.0 + tail)
+
+def preference_gap(win_pol, win_ref, lose_pol, lose_ref):
+    return (win_pol - win_ref) - (lose_pol - lose_ref)
+
+def squared_target_loss(gap_value, tau=0.5):
+    target = 1.0 / (2.0 * tau)
+    delta = gap_value - target
+    return delta * delta
+
+def logistic_pref_loss(gap_value, scale=2.0):
+    return -math.log(logistic(scale * gap_value))
+
+gap_now = preference_gap(-1.2, -1.6, -2.0, -1.5)
+print(gap_now, squared_target_loss(gap_now), logistic_pref_loss(gap_now))
+for gap_value in (1.0, 2.5, 0.0):
+    print(gap_value, squared_target_loss(gap_value), round(logistic_pref_loss(gap_value), 4))
+assert abs(gap_now - 0.9) < 1e-12
+assert abs(squared_target_loss(0.9) - 0.01) < 1e-12
+assert squared_target_loss(1.0) == 0.0
+assert abs(squared_target_loss(2.5) - 2.25) < 1e-12
+assert logistic_pref_loss(2.5) < logistic_pref_loss(1.0) < logistic_pref_loss(0.9)
+```
+
+The first line gives h = 0.9, the squared loss 0.01, and the comparison loss. The next three lines are the two losses at h = 1.0, 2.5, and 0.0. At h = 2.5 the squared loss rises to 2.25, while the comparison loss falls to about 0.0067.
+
+Why the target is 1/(2τ). IPO is one special case of ΨPO: the preference probability follows the identity map, and a KL term ties the policy to the reference model. If paired data record only the winner and not the win rate, the empirical loss reduces to regressing h onto the reciprocal of τ, then divided by 2. A smaller τ allows a larger target gap, so the policy may sit farther from the reference model. A larger τ shrinks the target gap and makes the update more conservative. The reference forward pass is still required, which differs from methods that no longer load a reference model.
+
+How to tell neighboring objectives apart. The comparison logistic loss has no finite gap at which the update is “enough.” Another family drops the reference model and still raises the winner’s probability; that supervised combination is not this squared regression. A length-normalized reference-free reward handles the bias that longer sentences have more negative log-probabilities; it does not set a regression target for h. IPO misses in two ways: if τ is too large, the gap is held too tight and the preference is not learned; if τ is too small, the target gap is large and the policy can still leave the reference model. Report the mean h, the fraction of gaps that cross the target, the KL from the reference model, and held-out preference accuracy. A falling training loss does not show whether the gap stopped near the target or already ran past it.
+
+**Follow-ups:** After τ changes from 0.5 to 0.1, what do the target and the loss at h = 0.9 become? When the labels almost always pick the same side, which of the logistic comparison and the squared regression is more likely to push the gap past the target? If the reference forward pass is removed, can h still be computed from the original definition?
+
+**Extended questions:**
+- Change the winner’s policy log-probability from −1.2 to −0.8, leave the rest unchanged, and recompute h and the squared loss.
+- Write the derivative of the squared loss with respect to h, and give the sign of that derivative at h = 2.5.
+- List a stopping observation: what to read from the mean h, the crossing fraction, and held-out accuracy.
+
+**Reasoning:** Paired preferences should update the policy, but the gap needs a ceiling. When preferences are nearly one-sided, a loss that only rewards a larger gap keeps falling. First use the log-probabilities to get h = 0.9, then use τ = 0.5 to get the target 1.0 and the loss 0.01. Then contrast h = 2.5: the squared loss rises to 2.25, while the logistic comparison loss keeps falling. Finally check whether the implementation’s coefficient matches the paper’s τ or its reciprocal. The numbers to report are 0.9, 1.0, 0.01, and 2.25, together with the opposite directions of the two losses after h crosses the target.

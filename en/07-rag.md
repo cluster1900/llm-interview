@@ -739,3 +739,40 @@ Failures need their own slices: the evaluator scores an expired clause high, sco
 - Design a held-out evaluator set with at least 20 passages each of current clauses, expired clauses, and lexically similar but off-topic chat, and explain why end-to-end accuracy alone is not enough.
 
 **Reasoning:** The goal is to decide, when retrieved-list quality is unstable, whether this batch of passages can be used, and then whether to refine, discard, or use both sides. The constraint is that the highest score is only a confidence, thresholds must be calibrated, and expired text cannot go straight to generation even if it was retrieved. First map the three highest scores onto Correct, Incorrect, and Ambiguous, then keep the strips scored 0.91 and 0.77 under the strip threshold. Then separate this from Self-RAG’s generation markers and from a path that only reranks and never discards. Accept the answer if the three actions, the two kept strips, and the evaluator layer that is at fault when an expired policy is scored high are all correct.
+
+## RAG-046. After a long report is cut into short leaves, a question such as “what is the main tension of the whole text” retrieves only unrelated detail spans. How does RAPTOR (Sarthi et al., 2024) build a tree recursively from the leaves? About how long are the paper’s leaves, and what is summarized after clustering? An illustrative tree has 640 leaves of 100 tokens, then 80 summaries of 50 tokens, then 10 summaries of 50 tokens, then a root summary of 80 tokens. What are the node count, the leaf tokens, the full-tree tokens, and the node count as a multiple of the leaf count? How do collapsed retrieval and layer-by-layer traversal differ? If traversal first sees 10 nodes under the root, then keeps top-2 among the children of the selected nodes, and each selected node has 8 children, how many nodes are scored? With a 2000-token budget, how many nodes fit if only 50-token summaries are taken, and how many if only 100-token leaves are taken? How does this differ from walking an existing heading tree?
+
+**Answer:** RAPTOR first cuts the corpus into contiguous leaves of about 100 tokens. If a sentence exceeds that length, the whole sentence moves to the next chunk so it is not cut in the middle. After the leaves are embedded, they are clustered, a language model writes a summary for each cluster, the summaries are embedded again, and clustering plus summarization repeats until further clustering is no longer feasible. The tree then holds both detail leaves and higher-level thematic summaries. In the illustrative tree the node count is 640+80+10+1 = 731, the leaf tokens are 640×100 = 64,000, and the full-tree tokens are 64,000+80×50+10×50+80 = 68,580. The node count is 731/640 = 1.1421875 times the leaf count, and the full-tree tokens are 68,580/64,000 = 1.0715625 times the leaf tokens. These 640/80/10/1 counts are a balanced tree for hand calculation, not cluster sizes measured in the paper. The paper uses soft clustering, so one leaf can belong to more than one cluster, and a real parent relation need not be a strict partition. Collapsed retrieval puts nodes from every layer into one candidate pool, ranks them by similarity to the question, and fills the prompt up to a token budget. Layer-by-layer traversal starts at the root layer, keeps the most similar nodes among the current candidates, and then looks only at the children of those nodes. Under the stated rule, the 10 nodes under the root are scored and 2 are kept; those 2 have 16 children, of which 2 are kept; those 2 have 16 leaves, of which 2 are kept. The number of scores is 10+16+16 = 42, fewer than the 731 nodes that collapsed retrieval scans. The cost is that a wrong choice at one layer removes a whole branch from later candidates. With a 2000-token budget, 50-token summaries fit 40 nodes, while 100-token leaves fit only 20. Walking an existing heading tree depends on the document’s own table of contents. RAPTOR’s tree is clustered by embedding similarity, so passages that share a theme but sit in distant sections can enter the same cluster.
+
+**Deep dive:** The node bill, the traversal count, and the budget can be run directly:
+
+```python
+leaves, leaf_tok = 640, 100
+n1, tok1 = 80, 50
+n2, tok2 = 10, 50
+root, root_tok = 1, 80
+nodes = leaves + n1 + n2 + root
+leaf_tokens = leaves * leaf_tok
+all_tokens = leaf_tokens + n1 * tok1 + n2 * tok2 + root * root_tok
+print(nodes, leaf_tokens, all_tokens, nodes / leaves, all_tokens / leaf_tokens)
+scored = 10 + 2 * 8 + 2 * 8
+print(scored, 2000 // 50, 2000 // 100)
+assert nodes == 731 and all_tokens == 68580
+assert abs(nodes / leaves - 1.1421875) < 1e-12
+assert scored == 42 and 2000 // 50 == 40 and 2000 // 100 == 20
+```
+
+The first line is the node count, leaf tokens, full-tree tokens, and the two ratios. The second line is the traversal score count 42, and the numbers of summary nodes and leaves that fit in a 2000-token budget, 40 and 20.
+
+Account for tree construction separately. The illustrative tree writes 80+10+1 = 91 summaries. The number of summary calls grows with depth, but each higher layer has fewer nodes, and the total cost usually grows roughly linearly with the leaf count rather than with every pair of leaves. The embedding model used for clustering must match the embedding used at query time, or the parent links will not live in the same space as the query. A summary is generated text and can drop numbers, exceptions, and negations. Detail questions still need a path back to the leaves, which is why collapsed retrieval is often steadier than reading only summary layers. The paper compared the two query methods on a small set of question-answering stories, found collapsed retrieval better, and used collapsed retrieval in the main experiments. That is a result on that setup; a new corpus needs a new measurement.
+
+Boundaries against neighboring methods. Recursive heading splits decide where a chunk ends. A locator prefix restores the section identity of a chunk. Long-window encoding followed by per-chunk pooling gives a short chunk vector more context. RAPTOR addresses a different gap: each short leaf can be locally correct, yet no node represents a theme that crosses spans. It also does not replace a relevance check after retrieval. If a summary is wrong, collapsed retrieval can still rank that summary first. Report leaf hits on detail questions, summary hits on thematic questions, whether numbers in a summary can still be checked against leaves, and the summary-token cost of building the tree.
+
+**Follow-ups:** If soft clustering hangs some leaves under two clusters, can 731 still be used directly as the index size? If a thematic question returns only the root summary and no leaves, which numbers disappear first? If traversal selects the wrong 2 nodes at the first layer, can a larger top-k later still recover the answer?
+
+**Extended questions:**
+- Change each summary from 50 tokens to 80 tokens and recompute the full-tree tokens and the ratio to leaf tokens.
+- Change traversal top-k from 2 to 3 and, under the same 8-child rule, say how many scores are computed.
+- Design a control with a detail question, a cross-span theme question, and a question whose summary deliberately changes one number, and compare collapsed retrieval with leaf-only retrieval.
+
+**Reasoning:** The goal is to make a cross-span theme retrievable while still allowing detail to return to the leaves. The constraint is that short leaves do not carry the higher-level theme, and layer-by-layer traversal drops a branch after a wrong choice. First compute 731 nodes and 68,580 tokens on the illustrative tree, then compare 731 scored nodes in collapsed retrieval with 42 scores in traversal. Then use the 2000-token budget to show that summaries and leaves fit different node counts. Accept the answer if those integers are right and thematic questions are scored separately from detail questions.
