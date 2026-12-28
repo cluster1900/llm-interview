@@ -950,3 +950,81 @@ Numerically, when |z| ≪ c the derivative is close to 1 and gradients pass thro
 - Design three missing-image probes: the model should refuse, should fall back to text context, and must never invent a number that was supposedly in the image.
 
 **Reasoning:** The goal is for several modalities in one sequence to be seen, numbered, and scored correctly. The constraint is that adjacency and generation targets differ by modality. Unify hidden width first, then use multi-axis positions and block masks to keep spatial structure, and recompute the sequence when a modality is missing rather than filling text pad. Accept on pure-text regression, image-grounded answers, and no invented scene when the image is absent.
+
+## ARCH-057. Late in a training run, one attention layer pushes its scores back into the tens and the distribution crowds toward one-hot again. Does QK-Norm act on the query and key, or on scores that already exist? In which slot does it sit among the projection, the head split, rotary positions, and the dot product? Take head width 4, query [4, 3, 0, 0], and keys [8, 6, 0, 0] and [0, 0, 3, 4]. Before and after per-head root-mean-square normalization, what are the dots, the scores after dividing by 2, and the normalized exponentials? If the query and the first key are both scaled by 3, how do those two dots move? Why did the 2025 Gemma 3 release swap this in for the tanh cap used by the 2024 Gemma 2 release? If the weights are already frozen and the forward graph lacks this step, can serving add it later?
+
+**Answer:** This step acts on each head’s own query vector and key vector. The usual form applies root-mean-square normalization, multiplies by a learned coefficient γ, and only then forms the scores. It controls vector scale; the scores themselves appear only after the dot product. One coherent order is projection, head split, per-head normalization, rotary positions, then the dot product. A rotation is orthogonal, so the root-mean-square does not change. Placing the norm before or after the rotation therefore has the same scale effect, but the order must follow the training graph. Here the query’s root-mean-square is 2.5, the first key’s is 5.0, and the second key’s is 2.5. Before normalization the two dots are 50 and 0; after dividing by 2 they are 25 and 0, and the normalized exponentials put nearly all mass on the first key, about [1.000000, 0.000000]. After per-head normalization with γ = 1, the query becomes [1.6, 1.2, 0, 0], the first key also becomes [1.6, 1.2, 0, 0], and the second key becomes [0, 0, 1.2, 1.6]. The dots become 4 and 0; after dividing by 2 they are 2 and 0, and the normalized exponentials are about [0.880797, 0.119203]. Scaling the query and the first key together by 3 lifts the raw dot from 50 to 450, a factor of 9, while the normalized dot stays at 4. The 2025 Gemma 3 release replaced the 2024 Gemma 2 cap because the cap waits until scores are already large and only then compresses them with tanh, whereas per-head normalization holds the query and key scale down before the dot product. If the weights are already frozen and the forward graph lacks this step, adding it at serving time moves the attention maps off the computation used in training. The weights need to be fit again with the step present, and then accepted again.
+
+**Deep dive:** The following snippet computes the root-mean-square values, the dots, and the normalized exponentials for head width 4:
+
+```python
+import math
+
+def root_mean_square(vec):
+    acc = 0.0
+    for value in vec:
+        acc += value * value
+    return math.sqrt(acc / len(vec))
+
+def unit_rms(vec):
+    scale = root_mean_square(vec)
+    return [value / scale for value in vec]
+
+def inner(left, right):
+    total = 0.0
+    for x, y in zip(left, right):
+        total += x * y
+    return total
+
+def normalize_exp(scores):
+    peak = scores[0]
+    for score in scores[1:]:
+        if score > peak:
+            peak = score
+    weights = []
+    denom = 0.0
+    for score in scores:
+        weight = math.exp(score - peak)
+        weights.append(weight)
+        denom += weight
+    return [weight / denom for weight in weights]
+
+query = [4.0, 3.0, 0.0, 0.0]
+key_a = [8.0, 6.0, 0.0, 0.0]
+key_b = [0.0, 0.0, 3.0, 4.0]
+print(root_mean_square(query), root_mean_square(key_a), root_mean_square(key_b))
+print(inner(query, key_a), inner(query, key_b))
+print(normalize_exp([inner(query, key_a) / 2.0, inner(query, key_b) / 2.0]))
+query_n = unit_rms(query)
+key_a_n = unit_rms(key_a)
+key_b_n = unit_rms(key_b)
+print(query_n, key_a_n, key_b_n)
+print(inner(query_n, key_a_n), inner(query_n, key_b_n))
+print(normalize_exp([inner(query_n, key_a_n) / 2.0, inner(query_n, key_b_n) / 2.0]))
+query_big = [3.0 * value for value in query]
+key_big = [3.0 * value for value in key_a]
+print(inner(query_big, key_big), inner(unit_rms(query_big), unit_rms(key_big)))
+assert abs(root_mean_square(query) - 2.5) < 1e-12
+assert abs(root_mean_square(key_a) - 5.0) < 1e-12
+assert abs(inner(query_n, key_a_n) - 4.0) < 1e-12
+assert abs(normalize_exp([2.0, 0.0])[0] - 0.8807970779778823) < 1e-12
+assert abs(inner(query_big, key_big) - 450.0) < 1e-12
+assert abs(inner(unit_rms(query_big), unit_rms(key_big)) - 4.0) < 1e-12
+```
+
+The print order is: three root-mean-square values; two raw dots; the distribution before normalization after dividing by 2; the three normalized vectors; the normalized dots and distribution; finally the raw dot 450 and the normalized dot 4 after both vectors are scaled by 3.
+
+Ask which axis is normalized first. The public Gemma 3 implementation works per head, on vectors whose length equals the head width. Some implementations normalize the whole query projection or key projection and only then split heads. Per-head work brings each head’s own root-mean-square near 1. Whole-projection work only stabilizes the concatenated vector, and one head can still be large or small. If the axis differs, the later score arithmetic cannot be reused.
+
+Relation to dividing by the square root of the head width. With γ = 1, each head’s Euclidean length after root-mean-square normalization equals the square root of the head width, because a root-mean-square of 1 means the sum of squares equals the head width. Two aligned vectors at that scale have a dot near the head width, so many implementations still divide by the square root of the head width. In this example the aligned normalized dot is 4, and dividing by 2 gives 2. If training used both steps, dropping either one at serving time shifts the score scale. A learned γ can stretch the post-norm scale again, so the scores are not forced into one fixed interval. What is actually blocked is this: when the raw projection is multiplied by one positive number, that multiplier no longer enters the dot product directly.
+
+Sources and boundaries. Normalizing queries and keys in deep attention appears in Dehghani and coauthors, 2023, for ViT-22B. In 2024, Chameleon applied mean-centered layer normalization to each head’s query and key. In 2025, Gemma 3 switched to per-head root-mean-square normalization and stated that it replaced the previous generation’s tanh cap. The cap is a ceiling on scores after they appear; per-head normalization is a scale control on the vectors before the dot product. Root-mean-square normalization on the residual path is a different site: it stabilizes hidden states from layer to layer and does not directly constrain one head’s query and key. Before serving, check three things: attention scores for the same input match between the training graph and the serving graph; scores barely move when the query and key are scaled together; and attention entropy on long context no longer collapses toward 0.
+
+**Follow-ups:** If the implementation normalizes the whole projection, can these head-width-4 numbers still stand for one real head? After γ rises to 3 in training, what does the normalized dot become? Can weights trained with the 2024 cap keep serving after the cap is merely swapped for per-head normalization?
+
+**Extended questions:**
+- Change the head width to 16, keep γ = 1 after normalization, and say what magnitude the aligned dot and the score after dividing by 4 should have.
+- Write the root-mean-square normalization formula, and name the step it skips relative to layer normalization, which subtracts the mean first.
+- Run the same checkpoint on a graph that already had per-head normalization in training and on a graph that adds it only at serving time, and list the tensors to compare.
+
+**Reasoning:** Reduce the question to one sentence: before the dot product, has the scale of the query and key been held down? Scores are sensitive to gaps, and if the query and key grow together the dot grows quadratically. Compute the per-head root-mean-square, then compare the dots before and after normalization. After both are multiplied by 3, the raw dot should grow by 9 and the normalized dot should stay 4. Then separate this step from dividing by the square root of the head width, from residual-path normalization, and from score capping. Check that the normalized distribution is about [0.880797, 0.119203], and that the normalized dot after scaling is still 4.

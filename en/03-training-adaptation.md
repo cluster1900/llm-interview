@@ -799,3 +799,73 @@ Limits: rsLoRA does not change the structure of the merge formula; at inference 
 - Why can “translate every smaller language into English and then train” not replace post-training acceptance in that language itself?
 
 **Reasoning:** The goal is for multilingual and multi-programming-language post-training to improve together, rather than letting the large languages swallow the smaller slices. The constraint is that languages with more inventory dominate the gradient. Set minimum mix shares and log the token share actually seen, then accept by language and by programming language.
+
+## TRAIN-045. Hidden two-dimensional weights still use AdamW, the first and second moments fill memory, and the momentum matrices of those layers have a high condition number, so the update is dominated by a few directions. What does Muon (Keller Jordan, 2024) do to such a matrix? Why do the token embedding, the output head, and the biases stay on AdamW? For momentum G = [[0.40, 1.20], [−0.80, 0.30]], what are its Frobenius norm, two singular values, condition number, and polar factor UVᵀ? What singular values should UVᵀ have? For one 4096×4096 matrix, how many GiB do Adam’s fp32 first and second moments occupy, and how many GiB does Muon’s single fp32 momentum occupy? Why does a production implementation use about 5 Newton-Schulz steps rather than an SVD on every step?
+
+**Answer:** Muon is an optimizer for two-dimensional hidden weights. It first forms the momentum update G, then replaces G with the nearest semi-orthogonal matrix, whose ideal target is UVᵀ from the singular value decomposition G = U Σ Vᵀ. Every singular direction is then brought to the same scale, so a few large singular values no longer dominate the step. The token embedding, the output head, biases, and gains stay on AdamW, because those parameters are not the dense two-dimensional maps inside hidden layers, and the public recipe leaves them on AdamW explicitly. For this G, the Frobenius norm is about 1.526434, the singular values are about 1.265636 and 0.853326, and the condition number is about 1.483181. The polar factor UVᵀ is about [[0.330350, 0.943858], [−0.943858, 0.330350]]; both of its singular values are 1, and the condition number becomes 1. A 4096×4096 matrix has 16,777,216 entries. Adam’s fp32 first and second moments occupy 2 × 16,777,216 × 4 = 134,217,728 bytes, which is 0.125 GiB. Muon keeps one fp32 momentum, 67,108,864 bytes, which is 0.0625 GiB. A full SVD on every large matrix is too slow, so production code approximates UVᵀ with a Newton-Schulz iteration. Keller Jordan’s public 2024 form uses 5 steps of a quintic with coefficients 3.4445, −4.7750, and 2.0315. That is approximate orthogonalization, not the exact UVᵀ. This toy uses classical Newton-Schulz: after normalizing by the largest singular value, 5 steps return the UVᵀ above, which is enough to check that orthogonalization should make every singular value 1.
+
+**Deep dive:** The polar factor, the classical iteration, and the memory bill can be run directly:
+
+```python
+import math
+
+def polar_2x2(G):
+    a, b = G[0]
+    c, d = G[1]
+    ata00, ata01, ata11 = a * a + c * c, a * b + c * d, b * b + d * d
+    tr = ata00 + ata11
+    det = ata00 * ata11 - ata01 * ata01
+    disc = math.sqrt(max(tr * tr - 4.0 * det, 0.0))
+    l1 = (tr + disc) / 2.0
+    l2 = (tr - disc) / 2.0
+    s1, s2 = math.sqrt(max(l1, 0.0)), math.sqrt(max(l2, 0.0))
+    v1 = [ata01, l1 - ata00] if abs(ata01) > 1e-15 else [1.0, 0.0]
+    n = math.hypot(v1[0], v1[1])
+    v1 = [v1[0] / n, v1[1] / n]
+    v2 = [-v1[1], v1[0]]
+    def apply(v):
+        return [G[0][0] * v[0] + G[0][1] * v[1], G[1][0] * v[0] + G[1][1] * v[1]]
+    u1 = apply(v1)
+    u2 = apply(v2)
+    u1 = [u1[0] / s1, u1[1] / s1]
+    u2 = [u2[0] / s2, u2[1] / s2]
+    polar = [
+        [u1[0] * v1[0] + u2[0] * v2[0], u1[0] * v1[1] + u2[0] * v2[1]],
+        [u1[1] * v1[0] + u2[1] * v2[0], u1[1] * v1[1] + u2[1] * v2[1]],
+    ]
+    return polar, (s1, s2)
+
+G = [[0.40, 1.20], [-0.80, 0.30]]
+polar, (s1, s2) = polar_2x2(G)
+frob = math.sqrt(sum(x * x for row in G for x in row))
+print(round(frob, 6), round(s1, 6), round(s2, 6), round(s1 / s2, 6))
+print([[round(x, 6) for x in row] for row in polar])
+X = [[G[i][j] / s1 for j in range(2)] for i in range(2)]
+for _ in range(5):
+    xtx = [[X[0][i] * X[0][j] + X[1][i] * X[1][j] for j in range(2)] for i in range(2)]
+    mid = [[3.0 - xtx[0][0], -xtx[0][1]], [-xtx[1][0], 3.0 - xtx[1][1]]]
+    X = [[0.5 * (X[i][0] * mid[0][j] + X[i][1] * mid[1][j]) for j in range(2)] for i in range(2)]
+err = max(abs(X[i][j] - polar[i][j]) for i in range(2) for j in range(2))
+print([[round(x, 6) for x in row] for row in X], err)
+n = 4096 * 4096
+print(2 * n * 4 / 2**30, n * 4 / 2**30)
+assert abs(frob - 1.5264337522473748) < 1e-12
+assert abs(s1 - 1.2656362863017376) < 1e-9 and abs(s2 - 0.8533257237399715) < 1e-9
+assert err < 1e-9
+assert 2 * n * 4 / 2**30 == 0.125 and n * 4 / 2**30 == 0.0625
+```
+
+The first line is the Frobenius norm, the two singular values, and the condition number. The second line is UVᵀ. The third line is the matrix after 5 classical Newton-Schulz steps and its maximum absolute error against UVᵀ. The last line is 0.125 and 0.0625.
+
+Why orthogonalize. If a hidden-layer update has a high condition number, the step moves almost only along a few directions, and other directions stay small even when their gradient is useful. Replacing the update with UVᵀ drops the singular values and keeps the directions, so weaker directions step at the same scale. This is not the same as Adam dividing each coordinate by a second moment: Adam rescales elements, while Muon rescales the singular directions of the whole matrix.
+
+Implementation boundaries. Muon takes only two-dimensional hidden weights; a convolution kernel is flattened to two dimensions first. Its learning rate cannot share AdamW’s number; public examples usually use a larger learning rate for the Muon group. Moonshot’s February 2025 report says that scaling Muon to larger language models needs weight decay and a careful match of the per-parameter update scale. Kimi K2 (Moonshot, 2025) further uses MuonClip: attention scores rise more easily under Muon, so after the update the Q and K projections are shrunk per head. That is a stabilizer, not the orthogonalization itself. Accept the change only after checking that hidden updates have nearly equal singular scales, that the embedding and output head still use AdamW, and that validation loss and step time are compared with an AdamW baseline.
+
+**Follow-ups:** If the output head is also handed to Muon, where does the public recipe expect the first failure? What range must the largest singular value enter before classical Newton-Schulz, and what happens otherwise? Muon saves optimizer state — do activation and weight memory fall with it?
+
+**Extended questions:**
+- Change G to [[2.0, 0.0], [0.0, 0.5]], write its singular values and UVᵀ, and say what the condition number changes from and to.
+- If the momentum is stored in bf16, how many GiB does one 4096×4096 momentum occupy?
+- Design a comparison table with parameter group, optimizer, learning rate, state bytes, and validation loss.
+
+**Reasoning:** The goal is to stop a hidden-layer step from being monopolized by a few singular directions, and to account for state memory. The constraint is that a full SVD is too slow, and the embedding and output head still belong on AdamW. First compute the singular values, condition number, and UVᵀ of the given G, then check that orthogonalization makes every singular value 1, and finally separate 0.125 GiB from 0.0625 GiB on a 4096×4096 matrix. Accept the answer if those numbers are right and the embedding and output head remain on AdamW.

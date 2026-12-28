@@ -1017,3 +1017,66 @@ Acceptance cannot look only at perplexity. On the same INT4 weights, report exac
 - Why can a rise in total throughput still mean the short-request experience got worse?
 
 **Reasoning:** The goal is for long-context optimizations not to sacrifice short-request first-token latency. The constraint is that the three save different resources, and mixed serving lets long requests hold the scheduler. Cap the prefill chunk and leave insertion room for short requests, then accept latency separately for short and long requests.
+
+## SERVE-069. After one layer’s weights are rounded directly to multiples of 0.5, the output error on calibration samples grows clearly. GPTQ (Frantar et al., 2022) does not rescale activations first. When one weight is quantized, it uses the Hessian of the calibration activations to change the weights that are not yet quantized. For one weight row w = [0.74, −0.26], the calibration activations are the two rows of X: [1.0, 1.0, 1.0, 0.9, 1.1] and [1.0, 0.95, 1.05, 1.0, 0.9]. What is H = 2XXᵀ before damping? After a damping of 0.01 times the mean diagonal, what is H? Which two values does nearest-grid rounding produce, and what is the squared output error on the calibration set? After left-to-right quantization and compensation, what does the second weight become before rounding, which two values are stored, and what is the squared error? Why can the second weight move farther from its original value while the output error becomes smaller? How does this differ from protecting salient channels by activation scale?
+
+**Answer:** GPTQ writes layer quantization as: on calibration inputs X, the quantized weights times X should stay close to the original weights times X. For one weight row the error is a quadratic form, and the Hessian is H = 2XXᵀ. Nearest-grid rounding only asks which grid point is closest to each weight, and ignores how that error is amplified or cancelled by the other input channels. GPTQ quantizes in a fixed order: after the current weight is rounded, it uses H⁻¹ to push that rounding error onto the weights that are not yet quantized, then continues. Before damping, H is [[10.04, 9.78], [9.78, 9.63]]. The mean diagonal is (10.04+9.63)/2 = 9.835, the damping is 0.09835, and after damping H is [[10.13835, 9.78], [9.78, 9.72835]]. Nearest-grid rounding sends 0.74 to 0.5 and −0.26 to −0.5, because the distance from −0.26 to −0.5 is 0.24, smaller than the distance 0.26 to 0. On the five calibration samples, the squared output error of those rounded weights is 1.129824. Left-to-right GPTQ also rounds the first weight to 0.5. After compensation, the second weight moves from −0.26 to about −0.018726, and rounding then lands on 0.0 rather than −0.5. The stored pair is [0.5, 0.0], and the squared error falls to 0.004374. The second weight’s distance from −0.26 changes from 0.24 to 0.26, so the weight itself is farther away, but the two activation columns are highly correlated, and the pair 0.5 and 0.0 is closer to the original outputs on these samples. Protecting salient channels by activation scale first enlarges the weight channels whose activations are large, then quantizes; the object being quantized is still the rescaled weight. GPTQ does not change channel scales. It changes the compensation of the remaining weights after a rounding step. The two can be used one after the other, but they are not the same operation.
+
+**Deep dive:** Nearest-grid rounding, compensation, and calibration error can be run directly:
+
+```python
+import math
+
+def nearest_half(x):
+    return math.floor(x / 0.5 + 0.5) * 0.5
+
+def invert2(H):
+    det = H[0][0] * H[1][1] - H[0][1] * H[1][0]
+    return [[H[1][1] / det, -H[0][1] / det], [-H[1][0] / det, H[0][0] / det]]
+
+def sse(w, wq, X):
+    err = 0.0
+    for t in range(len(X[0])):
+        y = w[0] * X[0][t] + w[1] * X[1][t]
+        yq = wq[0] * X[0][t] + wq[1] * X[1][t]
+        err += (yq - y) ** 2
+    return err
+
+w = [0.74, -0.26]
+X = [[1.0, 1.0, 1.0, 0.9, 1.1], [1.0, 0.95, 1.05, 1.0, 0.9]]
+H = [[2.0 * sum(X[i][s] * X[j][s] for s in range(5)) for j in range(2)] for i in range(2)]
+print(H)
+damp = 0.01 * (H[0][0] + H[1][1]) / 2.0
+H[0][0] += damp
+H[1][1] += damp
+print(damp, H)
+rtn = [nearest_half(w[0]), nearest_half(w[1])]
+Hinv = invert2(H)
+cur = w[:]
+q0 = nearest_half(cur[0])
+err = (cur[0] - q0) / Hinv[0][0]
+cur[1] -= err * Hinv[0][1]
+cur[0] = q0
+q1 = nearest_half(cur[1])
+gptq = [q0, q1]
+print(rtn, sse(w, rtn, X))
+print(cur[1], gptq, sse(w, gptq, X))
+assert rtn == [0.5, -0.5] and gptq == [0.5, 0.0]
+assert abs(sse(w, rtn, X) - 1.129824) < 1e-12
+assert abs(sse(w, gptq, X) - 0.004374) < 1e-12
+```
+
+The first line is H before damping. The second line is the damping and H after damping. The third line is the nearest-grid result and the error 1.129824. The fourth line is the second weight after compensation, the stored pair [0.5, 0.0], and the error 0.004374.
+
+Order and sign. The paper’s compensation is δ = −(w_q − quant(w_q)) / [H⁻¹]_{qq} · (H⁻¹)_{:,q}. Here the first rounding difference is 0.74−0.5 = 0.24, and the off-diagonal entry of H⁻¹ is negative, so compensation pushes the second weight upward, from −0.26 to about −0.018726. GPTQ quantizes every row of a layer in the same left-to-right order, so H⁻¹ can be shared across columns. An earlier procedure that chooses the next weight separately in each row is too slow for large models. Implementations often take a Cholesky factor of H⁻¹ and update in blocks of 128 columns. Those are speed changes; the objective is still “round one weight, compensate the rest.”
+
+Boundaries. The calibration set must cover the activations seen in serving. Random Gaussian inputs have the wrong correlation structure, and the compensation direction is then wrong. Damping makes H invertible, and the ratio belongs in the record; change the ratio and the toy value −0.018726 also changes. With group quantization, the grid scale comes from the weights inside the group, while compensation still runs along input channels. Do not treat the group size and the Hessian’s channel dimension as one number. GPTQ optimizes calibration output error. It does not promise that every weight stays closer to its original value, and it does not automatically protect channels whose activations are especially large. Report calibration output error, the change in the weights, and both clause-number copying and short chat. Weight mean squared error alone would mark this example, where the weight is farther and the output is closer, as a failure.
+
+**Follow-ups:** If compensation moves the second weight to 0.26, does nearest-grid rounding land on 0.5 or on 0.0? If the two activation columns are made almost uncorrelated, does compensation still push −0.26 across 0? If damping changes from 0.01 times the mean diagonal to 0.1, how does the second weight change after the first rounding?
+
+**Extended questions:**
+- Change the grid from 0.5 to 0.25, recompute the nearest-grid result, and say whether GPTQ still changes the second rounding.
+- Write the original output, the nearest-grid output, and the GPTQ output on the first sample.
+- Design a calibration check with three groups: correlated channels, nearly uncorrelated channels, and activations whose scale differs from serving by a factor of two.
+
+**Reasoning:** The goal is to keep calibration outputs close to the original layer after weights land on a coarse grid. The constraint is that nearest-grid rounding looks at one weight, while output error depends on activation correlation. First compute H and the nearest-grid error 1.129824, then compensate left to right and see the second weight move to about −0.018726 and round to 0.0, with error falling to 0.004374. Then explain why a weight farther from its original value can still make the output closer, and separate this from rescaling channels by activation. Accept the answer if the pairs [0.5, −0.5] and [0.5, 0.0] and the two squared errors are right.
